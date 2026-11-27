@@ -3095,6 +3095,12 @@ class FSDPPPOActor(FSDPEngine):
         return self.actor.compute_advantages(*args, **kwargs)
 
     def ppo_update(self, *args, **kwargs) -> None:
+        backend = getattr(self, "_adaptive_backend", None)
+        if backend is not None and backend.training_forward_in_workspace:
+            # Log-probability recomputation uses the default pool. Release its
+            # inactive cache before backward allocates in the private pool.
+            # clear_cache checks parked/CPU-backed state and preserves live data.
+            backend.clear_cache()
         self.actor.ppo_update(*args, **kwargs)
 
     @classmethod

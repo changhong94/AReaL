@@ -63,6 +63,7 @@ KV-migration benefit still needs ablation. See the
 | R030 | [Idle inference devices join training](optimizations/R030-idle-inference-training-expansion.md)                          | Full state validation passed; latest switch 15.31 s, development RL 2.31% faster; tokens differ, initialization excluded. Opt-in; see repeated results and limits. |
 | R031 | [Local deployment calibration](optimizations/R031-local-deployment-calibration.md)                                       | Machine-bound calibration, observations, provenance and revision history.                                                                                          |
 | R032 | [Training quality under NPU sharing](optimizations/R032-shared-training-quality.md)                                      | Planned; verify restored state during quality comparisons.                                                                                                         |
+| R033 | [Layerwise length forecasting: attempt not adopted](optimizations/R033-layerwise-length-forecast-negative-result.md)     | Shadow evaluation only; accuracy tradeoffs and overhead; no demonstrated RL benefit.                                                                               |
 
 ## Recording rules
 

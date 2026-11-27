@@ -42,12 +42,15 @@ def estimate_progress(route, engines, needed, group_size):
         score_tail=route.get("score_tail", 0.0),
         drain_seconds=None,
         drain_method="unknown",
+        drain_reason="unknown",
     )
     if not route["active"]:
-        result.update(drain_seconds=0.0, drain_method="empty")
+        result.update(
+            drain_seconds=0.0, drain_method="empty", drain_reason="no_active_leases"
+        )
         return result
     if not engines:
-        return result
+        return dict(result, drain_reason="engine_snapshot_unavailable")
     by_q = defaultdict(list)
     lengths = []
     for x in route["window_observations"]:
@@ -55,7 +58,7 @@ def estimate_progress(route, engines, needed, group_size):
             by_q[x["question_id"]].append(x["length"])
             lengths.append(x["length"])
     if not lengths:
-        return result
+        return dict(result, drain_reason="no_completed_lengths")
     # Simultaneously active requests drain together. Integrate the CDF of
     # their maximum residual, not the maximum of their individual means.
     supports = []
@@ -74,16 +77,26 @@ def estimate_progress(route, engines, needed, group_size):
         rank = lease["rank"]
         m = lease["metrics"]
         x = live[rank].get(lease["request_id"])
-        if (
-            x is None
-            or x["tokens"] <= 0
-            or not engines[rank].get("window", {}).get("decode")
-        ):
-            return result  # inconsistent poll or pending prefill; retain existing estimator
+        reason = None
+        if x is None:
+            reason = "active_request_missing"
+        elif x["tokens"] <= 0:
+            reason = "no_generated_tokens"
+        elif not engines[rank].get("window", {}).get("decode"):
+            reason = "decode_window_unavailable"
+        if reason is not None:
+            return dict(
+                result,
+                drain_reason=reason,
+                diagnostic_request_id=lease["request_id"],
+                diagnostic_rank=rank,
+            )
         gen = x["tokens"] + m["generated_tokens"]
         cap = m["max_new_tokens"]
         if gen > cap:
-            return result
+            return dict(
+                result, drain_reason="generated_exceeds_cap", diagnostic_rank=rank
+            )
         bins = engines[rank]["window"]["decode"]
         width = len(live[rank])
         nearest = min(abs(math.log2(b["concurrency"] / max(1, width))) for b in bins)
@@ -94,7 +107,9 @@ def estimate_progress(route, engines, needed, group_size):
         ]
         count = sum(b["count"] for b in sel)
         if not count:
-            return result
+            return dict(
+                result, drain_reason="decode_sample_count_zero", diagnostic_rank=rank
+            )
         tick = sum(b["seconds"] for b in sel) / count
         q = m.get("question_id")
         siblings = by_q.get(q, ())
@@ -121,6 +136,7 @@ def estimate_progress(route, engines, needed, group_size):
         drain_seconds=area,
         cap_at_observed_cadence=upper,
         drain_method="right_censored_cohort",
+        drain_reason="estimated",
         active_samples=len(supports),
         completed_samples=len(lengths),
     )

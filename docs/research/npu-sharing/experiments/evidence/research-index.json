@@ -491,5 +491,14 @@
     "code_paths": [
       "areal/infra/controller/rollout_controller.py"
     ]
+  },
+  {
+    "id": "R033",
+    "en": "optimizations/R033-layerwise-length-forecast-negative-result.md",
+    "zh": "optimizations/R033-layerwise-length-forecast-negative-result.zh.md",
+    "status_en": "Shadow evaluation completed; not adopted; end-to-end benefit unproven.",
+    "status_zh": "影子验证完成；未采用，端到端收益未确证。",
+    "code_paths": [],
+    "research_implementation": "/mnt/nvme2/areal-development/length-forecast-paper/benchmark/length_forecast/"
   }
 ]
