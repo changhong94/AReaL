@@ -13,7 +13,7 @@ import threading
 import time
 import urllib.request
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -28,7 +28,9 @@ def load_config(path):
         raise ValueError("Nonempty, uniquely named backends required")
     identities = set()
     for b in backends:
-        if not isinstance(b["capacity"], int) or not 1 <= b["capacity"] <= 32:
+        if not isinstance(b["capacity"], int) or not 1 <= b["capacity"] <= (
+            64 if b.get("provider") == "agentenv-worker" else 32
+        ):
             raise ValueError(
                 "Auxiliary study permits 1..32 configured slots per machine"
             )
@@ -107,7 +109,7 @@ def lease(cfg, timeout=300):
         time.sleep(0.01)
 
 
-def run_test(script, timeout=10, trace_fields=None, config_path=None):
+def run_test(script, timeout=10, trace_fields=None, config_path=None, reserved=None):
     import benchmark_trace as request_trace
     from e2b import Sandbox
     from e2b.sandbox.commands.command_handle import CommandExitException
@@ -120,7 +122,13 @@ def run_test(script, timeout=10, trace_fields=None, config_path=None):
     initialize_tls(cfg)
     fields = dict(trace_fields or {})
     queued = time.monotonic()
-    with lease(cfg, timeout=cfg.get("lease_timeout", 300)) as (backend, state):
+    allocation = (
+        nullcontext(reserved)
+        if reserved is not None
+        else lease(cfg, timeout=cfg.get("lease_timeout", 300))
+    )
+    with allocation as (backend, state):
+        state["release"] = False
         fields["sandbox_backend"] = backend["name"]
         access = backend["access"]
         sandbox = None

@@ -8,8 +8,10 @@ import asyncio
 import fcntl
 import os
 import sqlite3
+import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
 from pathlib import Path
 
 DEFAULT_REWARD_CONCURRENCY = 64
@@ -18,13 +20,19 @@ DEFAULT_REWARD_CONCURRENCY = 64
 class _Admission:
     """One arm-local registry, operated outside the asyncio event loop."""
 
-    def __init__(self, directory, owner):
+    def __init__(self, directory, owner, capacity=False):
+        self.pool = None
+        if capacity:
+            from sandbox_pool import load_config
+
+            self.pool = load_config(os.environ["KUASAR_CONFIG"])
         self.directory = directory
         self.owner = owner
         directory.mkdir(parents=True, exist_ok=True)
         self.life = (directory / (owner + ".owner")).open("a")
         fcntl.flock(self.life, fcntl.LOCK_EX)
-        self.db = sqlite3.connect(directory / "question-priority.sqlite", timeout=30)
+        name = "capacity-priority.sqlite" if capacity else "question-priority.sqlite"
+        self.db = sqlite3.connect(directory / name, timeout=30)
         self.db.executescript("""
             CREATE TABLE IF NOT EXISTS owners (id TEXT PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS groups (
@@ -67,6 +75,11 @@ class _Admission:
             self.db.executemany(
                 "DELETE FROM requests WHERE id=? AND state='pending'", cancelled
             )
+            if self.pool is not None:
+                claimed = []
+                self._claim_ready(claimed)
+                self.db.commit()
+                return claimed
             for number in range(DEFAULT_REWARD_CONCURRENCY):
                 stream = (self.directory / str(number)).open("a")
                 try:
@@ -102,6 +115,43 @@ class _Admission:
             for stream in leases:
                 stream.close()
 
+    def _claim_ready(self, claimed):
+        from sandbox_pool import lease
+
+        rows = self.db.execute(
+            """SELECT id, owner FROM requests WHERE state='pending'
+            ORDER BY CAST(group_id AS INTEGER), sample, id LIMIT ?""",
+            (DEFAULT_REWARD_CONCURRENCY,),
+        )
+        for ticket, owner in rows.fetchall():
+            if owner != self.owner:
+                break
+            with ExitStack() as holds:
+                try:
+                    backend, state = holds.enter_context(lease(self.pool, timeout=0))
+                except TimeoutError:
+                    break
+                # No VM exists until run_test starts. An unused reservation
+                # can safely be returned on cancellation or local contention.
+                state["release"] = True
+                for number in range(DEFAULT_REWARD_CONCURRENCY):
+                    stream = (self.directory / str(number)).open("a")
+                    try:
+                        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        stream.close()
+                        continue
+                    holds.callback(stream.close)
+                    break
+                else:
+                    break
+                handle = holds.pop_all()
+                handle.backend_slot = (backend, state)
+                claimed.append((ticket, handle))
+                self.db.execute(
+                    "UPDATE requests SET state='running' WHERE id=?", (ticket,)
+                )
+
     def finish(self, ticket):
         self.db.execute("DELETE FROM requests WHERE id=?", (ticket,))
         self.db.commit()
@@ -123,7 +173,8 @@ class QuestionRewardQueue:
     The registry directory must be shared by all rollout workers in this arm.
     """
 
-    def __init__(self):
+    def __init__(self, capacity=False):
+        self.capacity = capacity
         self.owner = uuid.uuid4().hex
         self.directory = Path(
             os.environ.get("AREAL_CODE_SLOT_DIR", "/run-output/sandbox-slots")
@@ -152,11 +203,19 @@ class QuestionRewardQueue:
         if group["size"] != group_size or sample_idx in group["seen"]:
             raise ValueError("Inconsistent or duplicate reward group sample")
         group["seen"].add(sample_idx)
+        return await self._submit(group["id"], sample_idx, call)
+
+    async def submit_ready(self, version, call):
+        if self.closed:
+            raise RuntimeError("Reward queue is closed")
+        return await self._submit(str(version), time.monotonic_ns(), call)
+
+    async def _submit(self, group_id, order, call):
         ticket = uuid.uuid4().hex
         future = asyncio.get_running_loop().create_future()
         job = dict(
-            group=group["id"],
-            sample=sample_idx,
+            group=group_id,
+            sample=order,
             future=future,
             call=call,
             registered=False,
@@ -188,7 +247,7 @@ class QuestionRewardQueue:
         try:
             if self.admission is None:
                 self.admission = await self._meta(
-                    _Admission, self.directory, self.owner
+                    _Admission, self.directory, self.owner, self.capacity
                 )
             while self.pending:
                 new = []
@@ -197,6 +256,13 @@ class QuestionRewardQueue:
                     if job["running"]:
                         continue
                     if job["future"].cancelled():
+                        cancelled.append((ticket,))
+                    elif self.capacity and (
+                        time.monotonic_ns() - job["sample"]
+                    ) / 1e9 >= self.admission.pool.get("lease_timeout", 300):
+                        job["future"].set_exception(
+                            TimeoutError("Scoring admission timed out")
+                        )
                         cancelled.append((ticket,))
                     elif not job["registered"]:
                         new.append((ticket, job["group"], job["sample"]))
@@ -235,6 +301,8 @@ class QuestionRewardQueue:
     async def _score(self, ticket, job, stream):
         def execute():
             try:
+                if self.capacity:
+                    return job["call"](reserved=stream.backend_slot)
                 return job["call"]()
             finally:
                 stream.close()

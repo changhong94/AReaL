@@ -214,7 +214,7 @@ def arguments():
     p.add_argument("--rl", choices=["math", "code"], default="math")
     p.add_argument(
         "--code-reward-scheduling",
-        choices=["answer", "question"],
+        choices=["answer", "question", "capacity"],
         default="answer",
         help="experimental R029 shared-arm scoring policy; fixed arm remains answer",
     )
@@ -433,7 +433,7 @@ def environment(shared):
         AREAL_BORROW_HORIZON=os.getenv("AREAL_BORROW_HORIZON", "reserve")
         if shared
         else "",
-        AREAL_ROUTE_FAST_SCAN=os.getenv("AREAL_ROUTE_FAST_SCAN", "0")
+        AREAL_ROUTE_FAST_SCAN=os.getenv("AREAL_ROUTE_FAST_SCAN", "1")
         if shared
         else "0",
         AREAL_TP_KV_PROTOCOL=os.getenv("AREAL_TP_KV_PROTOCOL", "voted")

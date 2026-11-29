@@ -633,9 +633,23 @@ class IdleTrainingPool:
             rollout.dispatcher.pause()
             rollout.dispatcher.fail_fast(exc)
 
+        config = self.trainer.config
+        final_target = batch * config.train_dataset.batch_size
+        final_batch = batch == config.total_train_steps
+
+        def entry_ready():
+            if (
+                final_batch
+                and rollout.staleness_manager.get_stats().accepted < final_target
+            ):
+                # The final outstanding answer can make the whole inference
+                # pool idle. Select the training layout after it is accepted.
+                return False
+            return rollout.training_prefetch_ready(target)
+
         self._entry_prefetch = TrainingRestorePrefetch(
             self.trainer._step_tail_executor,
-            lambda: rollout.training_prefetch_ready(target),
+            entry_ready,
             lambda: self._prepare_entry(batch),
             fail,
             batch,
@@ -647,10 +661,26 @@ class IdleTrainingPool:
         rollout.wait_shared_publication()
         rollout.wait_running_rebalance()
         snapshot = rollout.dispatcher.generation_work_snapshot()
+        config = self.trainer.config
+        batch_size = config.train_dataset.batch_size
+        total_steps = config.total_train_steps
+        stats = rollout.staleness_manager.get_stats()
+        rollout_complete = (
+            total_steps is not None
+            and total_steps > 0
+            and batch_size % (2 * config.actor.ppo_n_minibatches) == 0
+            and stats.accepted == total_steps * batch_size
+            and stats.running == 0
+        )
         decision = self._entry_budget.decide(
             batch,
             sum(snapshot.values()),
-            terminal=batch == self.trainer.config.total_train_steps,
+            terminal=batch == total_steps
+            and (
+                getattr(self.trainer, "eval_rollout", None) is None
+                or getattr(self.trainer, "valid_dataloader", None) is None
+            ),
+            rollout_complete=rollout_complete,
         )
         validation = os.getenv("AREAL_IDLE_ENTRY_VALIDATE_WORLDS", "")
         if validation:

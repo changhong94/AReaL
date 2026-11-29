@@ -153,7 +153,15 @@ class EntryBudget:
             baseline_layout=baseline,
         )
 
-    def decide(self, batch, runnable, terminal=False, remaining_prepare=None):
+    def decide(
+        self,
+        batch,
+        runnable,
+        terminal=False,
+        remaining_prepare=None,
+        *,
+        rollout_complete=False,
+    ):
         if runnable:
             return dict(
                 world_size=self.baseline_layout,
@@ -161,6 +169,32 @@ class EntryBudget:
                 runnable=runnable,
                 rate_source="current_run",
             )
+        # A finite run can exhaust its entire inference workload early. In
+        # that state DP2 displaces no generation. Use the existing ownership
+        # fence at activation, and account for an observed slower DP2 path.
+        if (
+            rollout_complete
+            and self.candidate_layouts == (1, 2)
+            and self.baseline_layout == 1
+        ):
+            single = self.estimate(batch, 1, "compute")
+            dual = self.estimate(batch, 2, "compute")
+            if single is not None:
+                prepare = self.estimate(batch, 2, "prepare")
+                publication = 0.0 if terminal else self.estimate(batch, 2, "return")
+                measured = (
+                    dual + prepare + publication
+                    if None not in (dual, prepare, publication)
+                    else None
+                )
+                if dual is None or (measured is not None and measured < single):
+                    return dict(
+                        world_size=2,
+                        reason="all_training_rollouts_accepted",
+                        prior_single_compute=single,
+                        prior_dual_path=measured,
+                        rate_source="current_run",
+                    )
         return self.decide_paths(
             batch,
             current_layout=self.baseline_layout,

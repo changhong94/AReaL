@@ -44,6 +44,49 @@ def test_entry_expires_old_workload_observations():
     assert budget.decide(5, 0)["reason"] == "insufficient_current_run_evidence"
 
 
+def test_completed_rollouts_use_idle_world_only_after_single_measurement():
+    budget = EntryBudget()
+    assert budget.decide(1, 0, rollout_complete=True)["world_size"] == 1
+    budget.observe(1, 1, "compute", 60)
+    assert budget.decide(2, 1, rollout_complete=True)["world_size"] == 1
+    assert budget.decide(2, 0, rollout_complete=False)["world_size"] == 1
+    assert budget.decide(2, 0, rollout_complete=True)["world_size"] == 2
+    budget.observe(2, 2, "prepare", 2)
+    budget.observe(2, 2, "compute", 48)
+    budget.observe(2, 2, "return", 15)
+    assert budget.decide(3, 0, rollout_complete=True)["world_size"] == 1
+    assert budget.decide(3, 0, terminal=True, rollout_complete=True)["world_size"] == 2
+
+
+def test_terminal_prefetch_waits_for_last_accepted_question(monkeypatch):
+    from areal.trainer import training_prefetch
+
+    pool = object.__new__(IdleTrainingPool)
+    rollout = Mock()
+    rollout.training_prefetch_target.return_value = 95
+    rollout.training_prefetch_ready.return_value = True
+    stats = SimpleNamespace(accepted=95)
+    rollout.staleness_manager.get_stats.return_value = stats
+    cfg = SimpleNamespace(
+        total_train_steps=3, train_dataset=SimpleNamespace(batch_size=32)
+    )
+    pool.trainer = SimpleNamespace(
+        config=cfg, rollout=rollout, _step_tail_executor=Mock()
+    )
+    pool._entry_prefetch = None
+    capture = Mock()
+    monkeypatch.setattr(training_prefetch, "TrainingRestorePrefetch", capture)
+    pool.arm(3)
+    ready = capture.call_args.args[1]
+    assert not ready()
+    stats.accepted = 96
+    assert ready()
+    pool._entry_prefetch = None
+    stats.accepted = 1
+    pool.arm(2)
+    assert capture.call_args.args[1]()
+
+
 @pytest.mark.parametrize("dual", [True, False])
 def test_entry_prepares_only_selected_world(dual):
     pool = object.__new__(IdleTrainingPool)
@@ -63,7 +106,11 @@ def test_entry_prepares_only_selected_world(dual):
     pool.trainer = SimpleNamespace(
         rollout=rollout,
         _memory_policy=Mock(),
-        config=SimpleNamespace(total_train_steps=6),
+        config=SimpleNamespace(
+            total_train_steps=6,
+            train_dataset=SimpleNamespace(batch_size=32),
+            actor=SimpleNamespace(ppo_n_minibatches=1),
+        ),
     )
     pool._prepare_entry(1)
     if dual:

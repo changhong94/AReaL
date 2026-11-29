@@ -44,14 +44,23 @@ def grade(completions, tests, imports, fields, queued_at):
         return grade_in_slot(completions, tests, imports, fields, queued_at)
 
 
-def grade_in_slot(completions, tests, imports, fields, queued_at):
+def grade_in_slot(completions, tests, imports, fields, queued_at, reserved=None):
     started = time.time()
     request_trace.emit("code_reward_begin", queued_at=queued_at, **fields)
     try:
         code = _extract_code_block(completions)
-        ok, error = run_test(
-            _build_test_script(code, tests, imports), trace_fields=fields
-        )
+        script = _build_test_script(code, tests, imports)
+        if reserved is None:
+            ok, error = run_test(script, trace_fields=fields)
+        else:
+            from sandbox_pool import run_test as pool_test
+
+            ok, error = pool_test(
+                script,
+                trace_fields=fields,
+                config_path=os.environ["KUASAR_CONFIG"],
+                reserved=reserved,
+            )
     except Exception as exc:
         request_trace.emit("code_reward_error", error_type=type(exc).__name__, **fields)
         raise

@@ -50,13 +50,21 @@ class CodeRLVRWorkflow(RLVRWorkflow):
         # Infrastructure failures propagate; only failed code tests score zero.
         policy = os.environ.get("AREAL_CODE_REWARD_SCHEDULING", "answer")
         call = partial(
-            grade_in_slot if policy == "question" else grade,
+            grade_in_slot if policy in ("capacity", "question") else grade,
             completions,
             task_data["tests"],
             task_data.get("imports", ""),
             fields,
             time.time(),
         )
+        if policy == "capacity":
+            loop = asyncio.get_running_loop()
+            queue = _question_queues.get((loop, policy))
+            if queue is None:
+                queue = _question_queues[(loop, policy)] = QuestionRewardQueue(
+                    capacity=True
+                )
+            return await queue.submit_ready(min(resp.output_versions, default=0), call)
         if policy == "question":
             context = workflow_context.get()
             loop = asyncio.get_running_loop()

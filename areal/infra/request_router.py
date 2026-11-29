@@ -42,7 +42,7 @@ class RequestLeasePool:
         self.change_listeners = []
         self.push_cancelled = None
         self.lock = Lock()
-        self.fast_scan = os.getenv("AREAL_ROUTE_FAST_SCAN", "0") == "1"
+        self.fast_scan = os.getenv("AREAL_ROUTE_FAST_SCAN", "1") == "1"
         self.task_affinity = task_affinity
         self.groups = {}
         self.horizon_mode = None
@@ -148,9 +148,19 @@ class RequestLeasePool:
                 and not available
                 and not self.rebalance_reservations
                 and not self.retained_kv_pins
-                and not self.groups
                 and not self.running_versions
             ):
+                # An existing group cannot admit onto a full replica. Preserve
+                # metadata checks even on the saturated fast path.
+                if self.groups:
+                    for pending in self.waiting.values():
+                        group = self.groups.get(pending["group_id"])
+                        if (
+                            pending["request_id"] not in active_ids
+                            and group
+                            and group["size"] != pending["group_size"]
+                        ):
+                            raise ValueError("Group size changed")
                 # No normal or reserved destination can issue a lease in this pass.
                 return None
             group_load = [
