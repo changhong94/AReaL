@@ -6,6 +6,7 @@ enables synchronized device windows (off by default), which change performance.
 """
 
 import asyncio
+import atexit
 import functools
 import json
 import os
@@ -14,6 +15,48 @@ import time
 from pathlib import Path
 
 _lock = threading.Lock()
+_stream = None
+_stream_path = None
+_stream_identity = None
+
+
+def _close_stream():
+    global _stream, _stream_path, _stream_identity
+    if _stream is not None:
+        _stream.close()
+    _stream = _stream_path = _stream_identity = None
+
+
+def _reset_child():
+    global _lock
+    _lock = threading.Lock()
+    _close_stream()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_child)
+atexit.register(_close_stream)
+
+
+def _append_record(directory, record):
+    global _stream, _stream_path, _stream_identity
+    name = os.path.join(directory, f"events-{os.getpid()}.jsonl")
+    identity = None
+    if name == _stream_path and _stream is not None:
+        try:
+            info = os.stat(name)
+            identity = (info.st_dev, info.st_ino)
+        except FileNotFoundError:
+            pass
+    if _stream is None or name != _stream_path or identity != _stream_identity:
+        _close_stream()
+        Path(directory).mkdir(parents=True, exist_ok=True)
+        _stream = open(name, "a", encoding="utf-8")
+        _stream_path = name
+        info = os.fstat(_stream.fileno())
+        _stream_identity = (info.st_dev, info.st_ino)
+    _stream.write(json.dumps(record) + "\n")
+    _stream.flush()
 
 
 def enabled() -> bool:
@@ -26,6 +69,9 @@ def emit(event: str, **fields) -> None:
         return
     record = dict(event=event, time=time.time(), pid=os.getpid(), **fields)
     with _lock:
+        if os.getenv("AREAL_REUSE_TRACE_FD") == "1":
+            _append_record(directory, record)
+            return
         path = Path(directory)
         path.mkdir(parents=True, exist_ok=True)
         with (path / f"events-{os.getpid()}.jsonl").open("a") as stream:

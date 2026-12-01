@@ -1344,6 +1344,9 @@ class FSDPEngine(TrainEngine):
         workspace = getattr(self._adaptive_backend, "workspace", None)
         if workspace is not None:
             workspace.check()
+        if action in ("reclaim", "offload"):
+            # A resident lease cannot span even an attempted memory eviction.
+            self._actor_eviction_epoch = getattr(self, "_actor_eviction_epoch", 0) + 1
         if action == "reclaim":
             if type(target_free_bytes) is not int or target_free_bytes < 0:
                 raise ValueError("reclaim requires a nonnegative free-memory target")
@@ -2486,6 +2489,22 @@ class FSDPEngine(TrainEngine):
 
         from areal.engine.colocation_memory import initialize_adam_states
 
+        if action == "resident_progress":
+            memory = getattr(self, "_adaptive_memory", None)
+            if (
+                memory is None
+                or memory.broken
+                or memory._missing
+                or self.is_offload
+                or self.world_size != 1
+            ):
+                raise RuntimeError("Retained single-rank actor is not fully resident")
+            return {
+                "version": self.get_version(),
+                "scheduler_epoch": self.lr_scheduler.last_epoch,
+                "snapshot_generation": self._idle_dram.generation,
+                "eviction_epoch": getattr(self, "_actor_eviction_epoch", 0),
+            }
         if action == "dram_progress":
             # Metadata only: a parked primary must never be restored merely to
             # inspect it before selecting a different training world.
@@ -3093,6 +3112,55 @@ class FSDPPPOActor(FSDPEngine):
     @torch.no_grad()
     def compute_advantages(self, *args, **kwargs) -> list[dict[str, Any]]:
         return self.actor.compute_advantages(*args, **kwargs)
+
+    def _can_share_proximal_forward(self):
+        # The single-worker local entry already excludes distillation, auxiliary
+        # actors, multimodal trajectories and resumable minibatch accumulation.
+        cfg = self.config
+        model = self.model_config
+        return (
+            os.getenv("AREAL_SHARE_PROXIMAL_FORWARD") == "1"
+            and cfg.recompute_logprob
+            and cfg.use_decoupled_loss
+            and cfg.prox_logp_method == "recompute"
+            and cfg.ppo_n_minibatches == 1
+            and cfg.disable_dropout
+            and not cfg.use_lora
+            and not cfg.use_sapo_loss
+            and model.model_type == "qwen2"
+            and model.attention_dropout == 0.0
+            and not self.is_vision_model
+        )
+
+    def local_grpo_update(self, trajectories):
+        """Single-worker path: intermediate tensors live only inside this RPC."""
+        from time import perf_counter
+
+        from torch import distributed as dist
+
+        if dist.is_initialized() and dist.get_world_size() != 1:
+            raise RuntimeError("local GRPO update requires one training rank")
+        data = [dict(item) for item in trajectories]
+        start = perf_counter()
+        shared_forward = self._can_share_proximal_forward()
+        if not shared_forward:
+            lp = self.compute_logp(data)
+            for row, value in zip(data, lp, strict=True):
+                row["prox_logp"] = value
+            del lp
+            self.get_device_stats().log("recompute logp")
+        after_forward = perf_counter()
+        adv = self.compute_advantages(data)
+        self.get_device_stats().log("compute advantages")
+        after_adv = perf_counter()
+        self.ppo_update(adv, shared_forward=shared_forward)
+        return {
+            "proximal_in_ppo": shared_forward,
+            "logp_s": after_forward - start,
+            "adv_s": after_adv - after_forward,
+            "ppo_s": perf_counter() - after_adv,
+            "rows": len(data),
+        }
 
     def ppo_update(self, *args, **kwargs) -> None:
         backend = getattr(self, "_adaptive_backend", None)

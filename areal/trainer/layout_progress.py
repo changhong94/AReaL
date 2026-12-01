@@ -140,3 +140,55 @@ def estimate_progress(route, engines, needed, group_size):
         active_samples=len(supports),
         completed_samples=len(lengths),
     )
+
+
+def estimate_entry_progress(route, engines, width, previous):
+    """Fill a just-rotated measurement window, never use old active leases.
+
+    This affects estimates only. Drain/pause, layout memory budgets and
+    optimizer transfer all still inspect live state at the actual transition.
+    """
+    live = estimate_progress(route, engines, 0, width)
+    if live["drain_seconds"] is not None or not previous or not engines:
+        return live
+    old_engines, old_route = previous
+    if len(old_engines) != len(engines) or old_route["capacity"] != route["capacity"]:
+        return live
+    if len(old_route["versions"]) != len(route["versions"]) or any(
+        not isinstance(v, int) or not isinstance(w, int) or not 0 <= v - w <= 1
+        for v, w in zip(route["versions"], old_route["versions"], strict=True)
+    ):
+        return live
+    if live["drain_reason"] not in (
+        "no_completed_lengths",
+        "decode_window_unavailable",
+    ):
+        return live
+    seen = {x["request_id"]: x for x in old_route["window_observations"]}
+    seen.update({x["request_id"]: x for x in route["window_observations"]})
+    if len(seen) < len(route["active"]):
+        return live
+    views = []
+    for engine, old in zip(engines, old_engines, strict=True):
+        window = engine.get("window", {})
+        if window.get("decode"):
+            views.append(engine)
+        else:
+            views.append(
+                dict(
+                    engine,
+                    window=dict(window, decode=old.get("window", {}).get("decode", [])),
+                )
+            )
+    obs = estimate_progress(
+        dict(route, window_observations=list(seen.values())), views, 0, width
+    )
+    if obs["drain_seconds"] is None:
+        return live
+    # When borrowing historical rates, charge the entire configured token cap
+    # at the observed cadence, not the much smaller expected residual.
+    return dict(
+        obs,
+        drain_seconds=max(obs["drain_seconds"], obs["cap_at_observed_cadence"]),
+        drain_method="prior_window_cap_at_observed_cadence",
+    )

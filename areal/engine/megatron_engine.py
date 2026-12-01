@@ -1306,6 +1306,19 @@ class MegatronEngine(TrainEngine):
 
     def forward_backward_batch(self, mb_list, process_output_fn, forward_only=False):
         self._ensure_ready()
+        # Native matmul workspace draws from device free memory, outside the
+        # tensor allocator. Release its unused cache before a pressured backward.
+        if not forward_only and getattr(self, "_shared_memory", None) is not None:
+            free = int(self._shared_memory.backend.free_memory()[0])
+            idle_cache = torch.npu.memory_reserved() - torch.npu.memory_allocated()
+            if free < 2 * 1024**3 and idle_cache >= 2 * 1024**3:
+                current_platform.synchronize()
+                current_platform.empty_cache()
+                self.logger.info(
+                    "Released inactive allocator cache before backward: free=%d cached=%d",
+                    free,
+                    idle_cache,
+                )
         with self._shared_scope("actor_workspace"):
             if not os.getenv("AREAL_IDLE_COLLECTIVE_MARGIN_BYTES"):
                 return self._forward_backward_batch_impl(
@@ -3721,6 +3734,33 @@ class MegatronPPOActor(MegatronEngine):
     @torch.no_grad()
     def compute_advantages(self, *args, **kwargs) -> list[dict[str, Any]]:
         return self.actor.compute_advantages(*args, **kwargs)
+
+    def local_grpo_update(self, trajectories):
+        """Single-worker path: intermediate tensors live only inside this RPC."""
+        from time import perf_counter
+
+        from torch import distributed as dist
+
+        if dist.is_initialized() and dist.get_world_size() != 1:
+            raise RuntimeError("local GRPO update requires one training rank")
+        data = [dict(item) for item in trajectories]
+        start = perf_counter()
+        lp = self.compute_logp(data)
+        for row, value in zip(data, lp, strict=True):
+            row["prox_logp"] = value
+        del lp
+        self.get_device_stats().log("recompute logp")
+        after_forward = perf_counter()
+        adv = self.compute_advantages(data)
+        self.get_device_stats().log("compute advantages")
+        after_adv = perf_counter()
+        self.ppo_update(adv)
+        return {
+            "logp_s": after_forward - start,
+            "adv_s": after_adv - after_forward,
+            "ppo_s": perf_counter() - after_adv,
+            "rows": len(data),
+        }
 
     def ppo_update(self, *args, **kwargs) -> None:
         self.actor.ppo_update(*args, **kwargs)

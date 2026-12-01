@@ -349,6 +349,7 @@ class RolloutController:
             handoffs=handoffs,
         )
         self._return_observation = (engines, route)
+        self._return_observed_version = self.get_version()
         summary = self._batch_calibration.freeze(engines, route, handoffs)
         if os.getenv("AREAL_QUEUE_REBALANCE", "1") == "1":
             import copy
@@ -668,7 +669,50 @@ class RolloutController:
         if future is not None:
             future.result()  # Surface failures before another actor update or evaluation.
 
-    def prepare_fixed_publication(self) -> None:
+    def _grace_before_publication(self, pool, target):
+        from areal.infra.ready_groups import wait_budget
+
+        if (
+            len(self.fixed_ranks) != 1
+            or getattr(self, "_return_observed_version", None) != self.get_version()
+        ):
+            return
+        (rank,) = self.fixed_ranks
+        accepted = self.staleness_manager.get_stats().accepted
+        missing = target - accepted
+        estimate = wait_budget(
+            getattr(self, "_return_observation", None),
+            self.fixed_ranks,
+            missing,
+            pool.restart_samples(rank),
+        )
+        if estimate is None:
+            return
+        chosen = estimate.pop("requests")
+        if not chosen.intersection(pool.active_requests(rank)):
+            return
+        started = time.monotonic()
+
+        def stop():
+            return self.training_prefetch_ready(target) or not chosen.intersection(
+                pool.active_requests(rank)
+            )
+
+        outcome = pool.drain_until(rank, started + estimate["budget"], stop)
+        after = self.staleness_manager.get_stats().accepted
+        self._pool_event(
+            "fixed_publication_ready_group_grace",
+            version=self.get_version(),
+            missing=missing,
+            accepted_before=accepted,
+            accepted_after=after,
+            elapsed=time.monotonic() - started,
+            outcome=outcome,
+            target_reached=after >= target,
+            **estimate,
+        )
+
+    def prepare_fixed_publication(self, waiting_target=None) -> None:
         self.wait_shared_publication()
         # Start every publication cycle, including cycles with no shared drain.
         # A later drain decision narrows this to the non-overlapped handoff tail.
@@ -683,6 +727,8 @@ class RolloutController:
         if pool is not None:
             for replica_rank in self.fixed_ranks:
                 pool.close(replica_rank)
+            if waiting_target is not None:
+                self._grace_before_publication(pool, waiting_target)
         self._group_rpc(self.fixed_ranks, "pause_generation", http_timeout=60.0)
         if pool is not None:
             for replica_rank in self.fixed_ranks:
@@ -1552,6 +1598,11 @@ class RolloutController:
                 return jsonify(pool.acquire(**payload))
             if action == "release":
                 pool.release(**payload)
+            elif action == "release_many":
+                from areal.infra.lease_receipts import apply_receipts
+
+                apply_receipts(pool, payload["receipts"])
+                request_trace.emit("route_receipts_ack", count=len(payload["receipts"]))
             elif action == "cancel":
                 pool.cancel_wait(**payload)
             elif action == "finish_group":

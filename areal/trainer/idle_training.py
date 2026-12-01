@@ -104,6 +104,7 @@ class IdleTrainingPool:
         started_snapshot = self.primary.idle_training_state("dram_start")
         self.snapshot_generation = started_snapshot["generation"]
         self.snapshot_actor = self.primary
+        self._resident_update = None
         self._device_keys = {
             "single": [
                 item["device"] for item in self.primary.idle_handoff("identity")
@@ -156,6 +157,49 @@ class IdleTrainingPool:
         self._prepare_standby()
         request_trace.emit(
             "idle_training_initialized", single_world_size=1, multi_world_size=2
+        )
+
+    def _can_retain_update(self):
+        return (
+            os.getenv("AREAL_RESIDENT_EXPORT", "0") == "1"
+            and os.getenv("AREAL_IDLE_FULL_VERIFY", "0") != "1"
+            and not self.active
+            and self.helper is None
+            and os.getenv("AREAL_IDLE_MID_BATCH", "0") != "1"
+            and getattr(self.trainer, "_fixed_weight_update_meta", None) is not None
+        )
+
+    def _check_retained(self, published):
+        batch, previous = self._resident_update
+        expected = dict(previous, version=batch if published else batch - 1)
+        if self.primary.idle_training_state("resident_progress") != expected:
+            raise RuntimeError(
+                "Retained actor ownership, version or optimizer epoch changed"
+            )
+        return batch
+
+    def materialize_resident(self, *, published):
+        if getattr(self, "_resident_update", None) is None:
+            return
+        batch = self._check_retained(published)
+        result = self.primary.idle_training_state("dram_start")
+        if result["version"] != (batch if published else batch - 1):
+            raise RuntimeError("Source version changed during resident export")
+        self.snapshot_generation = result["generation"]
+        self.snapshot_actor = self.primary
+        self._resident_update = None
+        request_trace.emit(
+            "idle_resident_export_materialized",
+            batch=batch,
+            generation=self.snapshot_generation,
+        )
+
+    def _lazy_standby(self):
+        return (
+            os.getenv("AREAL_LAZY_STANDBY", "0") == "1"
+            and not self.active
+            and self.helper is None
+            and os.getenv("AREAL_IDLE_MID_BATCH", "0") != "1"
         )
 
     def _prepare_standby(self, destination=None):
@@ -704,6 +748,7 @@ class IdleTrainingPool:
             and rollout.dispatcher.pause_if_generation_idle()
         )
         if use_multi:
+            self.materialize_resident(published=True)
             # Park inference and restore DP2 directly from its prepared DRAM
             # backup. The primary can still be completely unmapped here.
             with perf_tracer.trace_scope(
@@ -759,6 +804,19 @@ class IdleTrainingPool:
         return progress, True
 
     def _restore_single_from_dram(self):
+        if self._resident_update is not None:
+            if not getattr(
+                self.trainer.rollout, "_shared_held_for_training", False
+            ) or getattr(self.trainer, "_return_shared_inference", True):
+                raise RuntimeError(
+                    "Resident actor requires continuously held inference"
+                )
+            batch = self._check_retained(published=True)
+            self.trainer._memory_policy.train(resident=True)
+            self._check_retained(published=True)
+            self._resident_update = None
+            request_trace.emit("idle_resident_update_reused", batch=batch)
+            return
         progress, imported = self._entry_snapshot(self.primary)
         self.primary.set_version(progress["version"])
         self.trainer._memory_policy.train(resident=True)
@@ -768,8 +826,9 @@ class IdleTrainingPool:
         if imported:
             self.primary.idle_training_state("dram_clear_stage")
             self._standby = None
-        # Keep DP2's backup prepared for an optional later safe-boundary change.
-        if self._standby is None:
+        # Own-version DRAM export and all restore/verification fences stay intact.
+        # A real layout change calls _entry_snapshot/_transfer to stage on demand.
+        if self._standby is None and not self._lazy_standby():
             self._prepare_standby(self.multi)
 
     def _restore_multi_from_dram(self):
@@ -869,12 +928,32 @@ class IdleTrainingPool:
         self._helper_used = False
         self._join_standby()
         self.current = self.multi if self.active else self.primary
+        if self._can_retain_update():
+            if self._resident_update is not None:
+                raise RuntimeError("Previous resident update was not consumed")
+            progress = self.primary.idle_training_state("resident_progress")
+            if progress["version"] != batch - 1:
+                raise RuntimeError(
+                    "Resident update did not use the current training version"
+                )
+            self._resident_update = (batch, progress)
+            self.snapshot_generation = None
+            self.snapshot_actor = self.primary
+            request_trace.emit(
+                "idle_resident_export_deferred",
+                batch=batch,
+                scheduler_epoch=progress["scheduler_epoch"],
+            )
+            return
         started_snapshot = self.current.idle_training_state("dram_start")
         self.snapshot_generation = started_snapshot["generation"]
         self.snapshot_actor = self.current
         request_trace.emit("idle_dram_sync_started", batch=batch, dual=self.active)
         destination = self.primary if self.active else self.multi
-        self._prepare_standby(destination)
+        if self._lazy_standby():
+            request_trace.emit("idle_peer_stage_deferred", batch=batch)
+        else:
+            self._prepare_standby(destination)
         # Preserve the active engine for checkpoint/publication. There is no
         # mandatory DP2 -> DP1 device restoration after an optimizer update.
         prefix = getattr(self, "_prefix_stats", None)

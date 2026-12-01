@@ -43,6 +43,8 @@ class SparseKVPages:
         self.reserve_bytes = reserve_bytes
         self.capacity_blocks = num_blocks
         self.keep_idle_pages = keep_idle_pages
+        self.cache_verified_inventory = os.getenv("AREAL_BULK_KV_INVENTORY") == "1"
+        self._verified_mapping = None
         self.page = backend.page
         if self.page % bytes_per_block:
             raise ValueError("KV block must divide physical page size")
@@ -84,6 +86,20 @@ class SparseKVPages:
         ids = set(block_ids) | {0}
         if any(type(b) is not int or b < 0 or b >= self.capacity_blocks for b in ids):
             raise ValueError("Invalid KV block ID")
+        if self.cache_verified_inventory and not trim:
+            signature = (
+                self.capacity_blocks,
+                self.keep_idle_pages,
+                self.num_blocks,
+                self.blocks_per_page,
+                self.bytes_per_block,
+                self.page,
+                frozenset(self.mapped),
+            )
+            cached = self._verified_mapping
+            if cached is not None and cached[0] == signature and cached[1] == ids:
+                self.live = ids
+                return
         live = {b // self.blocks_per_page for b in ids}
         # Ascend kernels may access allocator padding beyond the tensor end.
         # Reserve an extra page and commit it only when the final block is live.
@@ -99,6 +115,8 @@ class SparseKVPages:
         remove = self.mapped - target
         add = target - self.mapped
         if not remove and not add:
+            if self.cache_verified_inventory and not trim:
+                self._verified_mapping = (signature, frozenset(ids))
             self.live = ids
             return
         self.backend.synchronize()
@@ -547,12 +565,34 @@ def flatten_blocks(groups):
     return result
 
 
-def pending_blocks(requests, output):
+def reference_blocks(requests, flatten):
+    return set().union(*(flatten(state.block_ids) for state in requests.values()))
+
+
+def bulk_blocks(requests, flatten):
+    result = set()
+    for state in requests.values():
+        groups = state.block_ids
+        if (
+            type(groups) not in (list, tuple)
+            or len(groups) != 1
+            or type(groups[0]) not in (list, tuple)
+        ):
+            return reference_blocks(requests, flatten)
+        try:
+            result.update(groups[0])
+        except TypeError:
+            return reference_blocks(requests, flatten)
+    # Nested hashable tuples must have the same recursive treatment as before.
+    if not all(type(value) is int for value in result):
+        return reference_blocks(requests, flatten)
+    return result
+
+
+def pending_blocks(requests, output, collector=None):
     if output.kv_cache_block_copies:
         raise ValueError("Dynamic KV does not support block copying")
-    ids = set()
-    for state in requests.values():
-        ids.update(flatten_blocks(state.block_ids))
+    ids = (collector or reference_blocks)(requests, flatten_blocks)
     for state in output.scheduled_new_reqs:
         ids.update(flatten_blocks(state.block_ids))
     ids.update(flatten_blocks(output.scheduled_cached_reqs.new_block_ids))
@@ -650,20 +690,23 @@ def install_dynamic_state_hook(cls):
     from functools import wraps
 
     original = cls._update_states
+    collector = (
+        bulk_blocks if os.getenv("AREAL_BULK_KV_INVENTORY") == "1" else reference_blocks
+    )
 
     @wraps(original)
     def update(self, output):
         pool = getattr(self, "_areal_dynamic_kv", None)
         if pool is None:
             return original(self, output)
-        before = pool.snapshot()
+        mapped_before = len(pool.mapped) * len(pool.tensors) * pool.page
         metadata_only = paused_completion_only(self, output, pool)
         if getattr(pool, "tp_protocol", "object") in {"fused", "voted"}:
             pins = getattr(self, "_areal_kv_import_pins", {})
 
             def before_update():
                 imported = set().union(*pins.values()) if pins else set()
-                return pending_blocks(self.requests, output) | imported
+                return pending_blocks(self.requests, output, collector) | imported
 
             # No collective lies between local ID preparation and its preflight.
             # Fencing the preparation result and hash together preserves the same
@@ -674,12 +717,7 @@ def install_dynamic_state_hook(cls):
             def after_update():
                 nonlocal result
                 result = original(self, output)
-                live = set().union(
-                    *(
-                        flatten_blocks(state.block_ids)
-                        for state in self.requests.values()
-                    )
-                )
+                live = collector(self.requests, flatten_blocks)
                 for rid in list(pins):
                     if rid in self.requests or rid in output.finished_req_ids:
                         del pins[rid]
@@ -688,7 +726,7 @@ def install_dynamic_state_hook(cls):
             coordinated_reconcile(pool, after_update, metadata_only=metadata_only)
         else:
             pending = coordinated_state_call(
-                pool, lambda: pending_blocks(self.requests, output)
+                pool, lambda: pending_blocks(self.requests, output, collector)
             )
             pins = getattr(self, "_areal_kv_import_pins", {})
             imported = set().union(*pins.values()) if pins else set()
@@ -696,20 +734,15 @@ def install_dynamic_state_hook(cls):
             result = coordinated_state_call(pool, lambda: original(self, output))
             live = coordinated_state_call(
                 pool,
-                lambda: set().union(
-                    *(
-                        set(flatten_blocks(state.block_ids))
-                        for state in self.requests.values()
-                    )
-                ),
+                lambda: collector(self.requests, flatten_blocks),
             )
             for rid in list(pins):
                 if rid in self.requests or rid in output.finished_req_ids:
                     del pins[rid]
             imported = set().union(*pins.values()) if pins else set()
             coordinated_reconcile(pool, live | imported, metadata_only=metadata_only)
-        after = pool.snapshot()
-        if before["mapped_bytes"] != after["mapped_bytes"]:
+        if mapped_before != len(pool.mapped) * len(pool.tensors) * pool.page:
+            after = pool.snapshot()
             logging.getLogger("vllm.areal_kv_slab").info(
                 "DYNAMIC_KV_RESIZE %s", json.dumps(after)
             )

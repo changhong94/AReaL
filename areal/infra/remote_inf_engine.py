@@ -41,6 +41,7 @@ from areal.api.io_struct import (
     WeightUpdateRequests,
 )
 from areal.infra import workflow_context
+from areal.infra.lease_receipts import releases
 from areal.infra.request_router import acquire_route, route_call, workflow_group_id
 from areal.infra.utils.concurrent import get_executor
 from areal.infra.utils.http import arequest_with_retry, get_default_connector
@@ -1174,17 +1175,19 @@ class RemoteInfEngine(InferenceEngine):
                                 )
                         acknowledged = True
                 finally:
-                    await asyncio.shield(
-                        route_call(
-                            session,
-                            router_addr,
-                            "release",
-                            ticket=lease["ticket"],
-                            lease_id=lease["lease_id"],
-                            uncertain=not acknowledged,
-                            observation=observation,
-                        )
+                    receipt = dict(
+                        ticket=lease["ticket"],
+                        lease_id=lease["lease_id"],
+                        uncertain=not acknowledged,
+                        observation=observation,
                     )
+                    if os.getenv("AREAL_COALESCE_LEASE_RECEIPTS") == "1":
+                        release = releases.send(
+                            route_call, session, router_addr, receipt
+                        )
+                    else:
+                        release = route_call(session, router_addr, "release", **receipt)
+                    await asyncio.shield(release)
                 if rejected:
                     request_trace.emit(
                         "route_rejected", segment=trace_segment, **trace_identity
@@ -1208,7 +1211,10 @@ class RemoteInfEngine(InferenceEngine):
                 )
 
             # Parse response using backend
-            gen_result = self.backend.parse_generation_response(result)
+            if lease is not None and os.getenv("AREAL_COALESCE_LEASE_RECEIPTS") == "1":
+                gen_result = parsed
+            else:
+                gen_result = self.backend.parse_generation_response(result)
             stop_reason = gen_result.stop_reason
             request_trace.emit(
                 "segment_return",

@@ -46,6 +46,13 @@ def render(root):
         figures=[],
         trace_status="Community detailed traces require a separate compatible reader; no synthetic traces.",
     )
+    no_device_windows = (
+        "latest" in times and settings.get("shared_synchronized_device_trace") is False
+    )
+    if no_device_windows:
+        summary["trace_status"] += (
+            " Shared synchronized device-window timing disabled; no device-window timing is available."
+        )
     (root / "summary.json").write_text(json.dumps(summary, indent=2))
     lines = [
         "# 独立源码运行结果",
@@ -71,6 +78,10 @@ def render(root):
     ]:
         if summary[key] is not None:
             lines.append(f"{label}：{summary[key]:.2f}%")
+    if no_device_windows:
+        lines.append(
+            "共享组未采集同步设备窗口，不能报告设备窗口耗时；训练循环墙钟计时仍有效。"
+        )
     text = "\n".join(lines) + "\n"
     (root / "summary.zh.md").write_text(text)
     (root / "index.html").write_text(

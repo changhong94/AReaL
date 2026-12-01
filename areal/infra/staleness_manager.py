@@ -6,6 +6,8 @@ This module provides the StalenessManager class which manages capacity
 and staleness constraints for asynchronous rollout generation in RL training.
 """
 
+import os
+import time
 from collections.abc import Callable
 from threading import Lock
 from typing import Protocol
@@ -71,6 +73,9 @@ class StalenessManager:
         # Thread-safe access to rollout statistics
         self.lock = Lock()
         self.rollout_stat = RolloutStat()
+        self._layout_hold_version = None
+        self._last_accept = None
+        self._track_layout_slack = os.getenv("AREAL_FULL_BUFFER_ENTRY") == "1"
         self._live_tasks: set[int] = set()
         self._generation_finished: set[int] = set()
 
@@ -132,7 +137,48 @@ class StalenessManager:
                 capacity = min(
                     capacity, self.get_pending_limit() - self.rollout_stat.running
                 )
+            if (
+                self._layout_hold_version is not None
+                and current_version <= self._layout_hold_version
+            ):
+                return min(capacity, 0)
             return capacity
+
+    def hold_full_buffer_for_layout(self, version, minimum_idle):
+        # Called while submissions are paused, before publishing this version.
+        # The previous version's admission limit must also have been exhausted.
+        with self.lock:
+            current = self.version_provider.get_version()
+            width = self.consumer_batch_size
+            accepted = self.rollout_stat.accepted
+            ceiling = (current + self.max_staleness + 1) * width
+            if (
+                version != current + 1
+                or self._layout_hold_version is not None
+                or width <= 0
+                or accepted < (version + 2) * width
+                or accepted != ceiling
+                or self.rollout_stat.running
+                or self._last_accept is None
+            ):
+                return None
+            slack = time.monotonic() - self._last_accept
+            if slack < minimum_idle:
+                return None
+            self._layout_hold_version = version
+            return dict(
+                version=version,
+                accepted=accepted,
+                idle_seconds=slack,
+                minimum_idle=minimum_idle,
+            )
+
+    def release_layout_hold(self, version):
+        with self.lock:
+            if self._layout_hold_version != version:
+                return False
+            self._layout_hold_version = None
+            return True
 
     def on_version_recovered(self, version: int) -> None:
         """Adjust accepted count after checkpoint recovery.
@@ -183,6 +229,8 @@ class StalenessManager:
             self._live_tasks.discard(task_id)
             self._generation_finished.discard(task_id)
             self.rollout_stat.accepted += 1
+            if self._track_layout_slack:
+                self._last_accept = time.monotonic()
 
     def on_rollout_rejected(self, task_id: int | None = None) -> None:
         """Callback when a rollout completes but is rejected.

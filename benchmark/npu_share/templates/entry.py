@@ -63,7 +63,8 @@ def main():
         assert sys.version_info[:2] == (3, 12), sys.version
     event("python", version=sys.version, executable=sys.executable)
     config, _ = load_expr_config(sys.argv[1:], GRPOConfig)
-    assert os.environ.get("AREAL_NPU_DEVICE_TRACE") == "1"
+    device_trace = SETTINGS.get("shared_synchronized_device_trace", True)
+    assert os.environ.get("AREAL_NPU_DEVICE_TRACE") == ("1" if device_trace else "0")
     assert (
         config.total_train_epochs == 1
         and config.total_train_steps == SETTINGS["batches"]
@@ -81,7 +82,7 @@ def main():
         total_batches=SETTINGS["batches"],
         npu_share=config.npu_share,
         concurrency=config.rollout.max_concurrent_rollouts,
-        npu_device_trace=True,
+        npu_device_trace=device_trace,
         periodic_npu_sampling=True,
     )
     tokenizer = load_hf_tokenizer(config.tokenizer_path)

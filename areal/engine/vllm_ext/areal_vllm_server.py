@@ -3,6 +3,7 @@
 import asyncio
 import inspect
 import logging
+import os
 from http import HTTPStatus
 
 import uvloop
@@ -102,6 +103,8 @@ _trace_paused_requests = set()
 _retained_evacuation_event = asyncio.Event()
 
 original_generate = inspect.unwrap(_decorated_generate)
+
+_final_segment_delivery = os.getenv("AREAL_FINAL_SEGMENT_DELIVERY") == "1"
 
 
 logger = init_logger("areal_vllm_server")
@@ -787,12 +790,24 @@ async def generate(request: GenerateRequest, raw_request: Request):
             raise HTTPException(
                 status_code=400, detail="Shared request routing requires stream=False"
             )
+        token_ids_selected = False
+        if os.getenv("AREAL_INTERNAL_TOKEN_IDS") == "1":
+            from areal.engine.vllm_ext.internal_tokens import use_token_ids
+
+            token_ids_selected = use_token_ids(request)
+        delivery_selected = False
+        if _final_segment_delivery:
+            from areal.engine.vllm_ext.final_segment import use_final_delivery
+
+            delivery_selected = use_final_delivery(request)
         token = routed_request.set(True)
         rid = request.request_id
         request_trace.emit(
             "server_arrival",
             request_id=rid,
             server_rank=int(raw_request.headers["X-Areal-Route-Rank"]),
+            final_segment_delivery=delivery_selected,
+            token_ids_only=token_ids_selected,
         )
         _trace_active_requests.add(rid)
         handoff_ticket = None

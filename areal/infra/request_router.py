@@ -57,6 +57,9 @@ class RequestLeasePool:
         self.window_observations = []
         self.batch_metrics = os.getenv("AREAL_BATCH_DRAIN_METRICS", "0") == "1"
         self.window_migrations = []
+        self.same_rank_restarts = (
+            {} if os.getenv("AREAL_READY_GROUP_GRACE") == "1" else None
+        )
         self.interrupted = {}
         self.rebalance_reservations = {}
         self.running_moved = set()
@@ -297,6 +300,14 @@ class RequestLeasePool:
             lease["acquired_monotonic"] = time.monotonic()
             self.active[ticket] = lease
             previous = self.interrupted.pop(request_id, None)
+            if (
+                previous is not None
+                and previous[0] == rank
+                and self.same_rank_restarts is not None
+            ):
+                samples = self.same_rank_restarts.setdefault(rank, [])
+                samples.append(time.monotonic() - previous[1])
+                del samples[:-128]
             if previous is not None and previous[0] != rank:
                 self.window_migrations.append(time.monotonic() - previous[1])
             request_trace.emit("route_acquire", **lease)
@@ -362,6 +373,8 @@ class RequestLeasePool:
                             request_id=lease["request_id"],
                             question_id=question,
                             length=int(observation["total_tokens"]),
+                            lease_id=lease["lease_id"],
+                            released_monotonic=time.monotonic(),
                             lease_seconds=time.monotonic()
                             - lease["acquired_monotonic"],
                             done=True,
@@ -654,6 +667,10 @@ class RequestLeasePool:
                         self.running_versions.pop(rid, None)
                     del self.rebalance_reservations[rid]
 
+    def restart_samples(self, rank):
+        with self.lock:
+            return tuple((self.same_rank_restarts or {}).get(rank, ()))
+
     def active_requests(self, rank: int) -> list[str]:
         with self.lock:
             if self.error:
@@ -715,7 +732,13 @@ async def route_call(session, address: str, action: str, **payload):
     exact ticket/payload so the retry acknowledges that lease, rather than creating
     a second execution. Server/application errors remain fatal.
     """
-    retryable = action in {"acquire", "release", "cancel", "finish_group"}
+    retryable = action in {
+        "acquire",
+        "release",
+        "release_many",
+        "cancel",
+        "finish_group",
+    }
     deadline = time.monotonic() + _ROUTE_TIMEOUT
     lane = _route_lane(address, action)
     for attempt in range(_ROUTE_ATTEMPTS):

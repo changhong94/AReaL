@@ -25,6 +25,7 @@ class RunnerTests(unittest.TestCase):
             ]:
                 opts = SimpleNamespace(
                     adaptive_concurrency="capacity",
+                    arms="shared",
                     render_only=False,
                     npu_count=2,
                     inference_tp=1,
@@ -56,6 +57,62 @@ class RunnerTests(unittest.TestCase):
             run.validate_idle_devices(raw, devices, [], [4, 5])
         with self.assertRaises(RuntimeError):
             run.validate_idle_devices("", devices, [], [4, 5])
+
+    def test_shared_defaults_respect_explicit_overrides(self):
+        with patch.dict("os.environ", {}, clear=True):
+            self.assertEqual(run.environment(True)["AREAL_LOCAL_GRPO_UPDATE"], "1")
+            self.assertEqual(run.environment(True)["AREAL_FULL_BUFFER_ENTRY"], "1")
+            self.assertEqual(run.environment(True)["AREAL_IDLE_TRAINING"], "1")
+            self.assertNotIn("AREAL_LOCAL_GRPO_UPDATE", run.environment(False))
+        with patch.dict(
+            "os.environ", {"AREAL_LOCAL_GRPO_UPDATE": "0", "AREAL_IDLE_TRAINING": "0"}
+        ):
+            self.assertEqual(run.environment(True)["AREAL_LOCAL_GRPO_UPDATE"], "0")
+            self.assertEqual(run.environment(True)["AREAL_IDLE_TRAINING"], "0")
+
+    def test_synchronized_device_trace_is_opt_out_for_latest_only(self):
+        profile = dict(
+            model="/model",
+            driver="/driver",
+            npu_smi="/smi",
+            cann_env=[],
+            devices=[0, 1],
+            engines={"fsdp": {"python": "/bin/python"}},
+            datasets={"math": {"train": "/train", "test": "/test"}},
+        )
+        settings = dict(
+            engine="fsdp", rl="math", container_prefix="bench", image_id="image"
+        )
+        arm_args = {}
+        for flags, expected in (
+            ([], True),
+            (["--no-synchronized-device-trace"], False),
+        ):
+            with patch.object(sys, "argv", ["run_bench.py", *flags]):
+                setting = run.arguments().shared_synchronized_device_trace
+            self.assertIs(setting, expected)
+            for arm in (None, "fixed", "colocated", "latest"):
+                args, _ = run.docker_args(
+                    profile,
+                    dict(settings, shared_synchronized_device_trace=setting),
+                    Path("/tmp/bench"),
+                    arm,
+                )
+                arm_args[arm, expected] = args
+                if arm:
+                    self.assertIn(
+                        "AREAL_REQUEST_TRACE_DIR=/run-output/request-events", args
+                    )
+                if arm == "latest":
+                    self.assertIn(f"AREAL_NPU_DEVICE_TRACE={int(expected)}", args)
+        for arm in (None, "fixed", "colocated"):
+            self.assertEqual(arm_args[arm, True], arm_args[arm, False])
+        default_env = run.environment(True)
+        changed = run.environment(True, synchronized_device_trace=False)
+        self.assertEqual(
+            {k for k in default_env if default_env[k] != changed[k]},
+            {"AREAL_NPU_DEVICE_TRACE"},
+        )
 
     def test_code_reward_policy_is_opt_in(self):
         with patch.object(sys, "argv", ["run_bench.py"]):
@@ -211,7 +268,7 @@ class RunnerTests(unittest.TestCase):
 
             def snap(repo, dest):
                 dest.mkdir()
-                return {"head": "test", "files": {}}
+                return {"head": "test", "files": {}, "run_tag": "20261201_0000_test_0"}
 
             telemetry = SimpleNamespace(
                 sampler=lambda *a: None,
@@ -261,7 +318,7 @@ class RunnerTests(unittest.TestCase):
                         run.main()
                 else:
                     run.main()
-            workspace = next((base / "runs").iterdir())
+            workspace = next(p for p in (base / "runs").iterdir() if p.is_dir())
             state = json.loads((workspace / "state.json").read_text())
             settings = json.loads((workspace / "settings.json").read_text())
             self.assertEqual(settings["inference_mode"], "graph")

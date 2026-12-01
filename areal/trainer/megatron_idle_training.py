@@ -380,6 +380,9 @@ class MegatronIdleTrainingPool(IdleTrainingPool):
         rate = observed / elapsed if observed > 0 and elapsed > 0 else None
         if rate is not None:
             self._question_rate = rate
+        # Timestamp before capturing the active set so collection and RPC time
+        # cannot shorten a measured remaining duration.
+        observed_at = time.monotonic()
         route = ro._request_pool.drain_snapshot()
         leases = len(route["active"])
         durations = [
@@ -446,6 +449,49 @@ class MegatronIdleTrainingPool(IdleTrainingPool):
         progress = estimate_progress(
             route, engines, missing, self.trainer.config.gconfig.n_samples
         )
+        if (
+            os.getenv("AREAL_PRIOR_ENTRY_WINDOW", "0") == "1"
+            and not self._no_next_batch
+            and missing == 0
+            and leases
+            and progress["drain_seconds"] is None
+        ):
+            from areal.trainer.layout_progress import estimate_entry_progress
+
+            progress = estimate_entry_progress(
+                route,
+                engines,
+                self.trainer.config.gconfig.n_samples,
+                getattr(ro, "_return_observation", None),
+            )
+        self._entry_sample = None
+        if os.getenv("AREAL_ENTRY_LEASE_COHORTS", "0") == "1":
+            from areal.trainer.drain_cohorts import DrainCohorts
+
+            if not hasattr(self, "_entry_cohorts"):
+                self._entry_cohorts = DrainCohorts()
+            history = self._entry_cohorts
+            previous = getattr(ro, "_return_observation", None)
+            if previous:
+                history.observe(
+                    previous[1]["window_observations"], batch, time.monotonic()
+                )
+            history.observe(route["window_observations"], batch, time.monotonic())
+            if (
+                current == 1
+                and not self._no_next_batch
+                and leases
+                and not missing
+                and progress["drain_seconds"] is None
+            ):
+                self._entry_sample = (batch, route, observed_at)
+                estimate = history.forecast(route, batch)
+                if estimate is not None:
+                    progress = dict(
+                        progress,
+                        drain_seconds=estimate,
+                        drain_method="observed_matching_leases",
+                    )
         result = predict_layout(
             current,
             compute,
@@ -460,6 +506,8 @@ class MegatronIdleTrainingPool(IdleTrainingPool):
             retains_inference=self._retains,
             progress=progress,
         )
+        if os.getenv("AREAL_FULL_BUFFER_ENTRY") == "1":
+            self._last_entry_economics = (batch, current, result["candidates"])
         return dict(
             result,
             accepted=result["world_size"] == self._expanded,
@@ -470,6 +518,35 @@ class MegatronIdleTrainingPool(IdleTrainingPool):
             calibration_revision=getattr(self, "cache_ref", {}).get("revision"),
             measurement_origins=dict(self.cost_origins),
         )
+
+    def hold_for_next_layout(self, version):
+        if (
+            os.getenv("AREAL_FULL_BUFFER_ENTRY") != "1"
+            or not self.critical
+            or os.getenv("AREAL_IDLE_PREEMPT_ALL") != "1"
+        ):
+            return
+        last = getattr(self, "_last_entry_economics", None)
+        if (
+            last is None
+            or last[0] != version
+            or last[1] != self._base
+            or self.current is not self.primary
+        ):
+            return
+        current = last[2][self._base]
+        other = last[2][self._expanded]
+        costs = [other[key] for key in ("compute", "entry", "publication")]
+        if current["total"] is None or any(v is None for v in costs):
+            return
+        # Charge an entire return transfer, including time outside the entry RPC.
+        back = max(self._transfer_costs[-3:] or [self.deployment_transfer])
+        if current["total"] <= sum(costs) + back:
+            return
+        manager = self.trainer.rollout.staleness_manager
+        hold = manager.hold_full_buffer_for_layout(version, back + other["publication"])
+        if hold is not None:
+            request_trace.emit("full_buffer_entry_hold", **hold)
 
     def _try_initial_preemption(self, batch):
         all_batches = os.getenv("AREAL_IDLE_PREEMPT_ALL", "0") == "1"
@@ -556,6 +633,27 @@ class MegatronIdleTrainingPool(IdleTrainingPool):
         )
         end_to_end = time.monotonic()
         applied = self._apply_preemption(batch, decision)
+        if os.getenv("AREAL_FULL_BUFFER_ENTRY") == "1" and batch > 0:
+            if rollout.staleness_manager.release_layout_hold(batch - 1):
+                # DP2 already paused all inference under its normal version fence.
+                # DP1 keeps the dedicated replica usable immediately.
+                request_trace.emit(
+                    "full_buffer_entry_release",
+                    batch=batch,
+                    world_size=2 if self.active else 1,
+                )
+        sample = getattr(self, "_entry_sample", None)
+        if (
+            sample is not None
+            and sample[0] == batch
+            and applied
+            and decision["world_size"] == decision["current_world"] == 1
+            and self._entry_actor is self.primary
+        ):
+            # The switch changes the subsequent lease service. Learn only
+            # when the original inference pool actually continued generating.
+            self._entry_cohorts.capture(sample[1], batch, sample[2])
+        self._entry_sample = None
         if applied and getattr(self, "critical", False):
             w = 2 if self._entry_actor is self.multi else 1
             # Only ready-entry samples: do not relabel stale CPU transfer or resident reuse.

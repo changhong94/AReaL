@@ -243,6 +243,13 @@ def arguments():
         type=positive,
         help="actor microbatch token limit; defaults to the training template",
     )
+    p.add_argument(
+        "--no-synchronized-device-trace",
+        action="store_false",
+        dest="shared_synchronized_device_trace",
+        help="Shared arm only: omit synchronized NPU decode windows for a timing A/B; "
+        "retain request traces and periodic device sampling (default: trace windows).",
+    )
     p.add_argument("--batches", type=positive, default=6)
     p.add_argument(
         "--batch-size",
@@ -357,6 +364,17 @@ def running(name):
 
 
 def render(workspace, profile):
+    settings_path = workspace / "settings.json"
+    if settings_path.is_file():
+        settings = json.loads(settings_path.read_text())
+        if settings.get("shared_synchronized_device_trace") is False and settings.get(
+            "source_provenance"
+        ):
+            # No device envelopes exist in timing-only runs: report real wall times.
+            from independent_report import render as render_independent
+
+            render_independent(workspace)
+            return
     renderer = workspace / "benchmark/render.py"
     command(
         [
@@ -414,7 +432,7 @@ def freeze(repo, dest):
     )
 
 
-def environment(shared):
+def environment(shared, *, synchronized_device_trace=True):
     env = {
         k: str(int(shared))
         for k in [
@@ -445,10 +463,18 @@ def environment(shared):
         AREAL_TRAIN_PRIORITY_INFERENCE=(
             os.getenv("AREAL_TRAIN_PRIORITY_INFERENCE", "0") if shared else "0"
         ),
-        AREAL_IDLE_CRITICAL_PATH=os.getenv("AREAL_IDLE_CRITICAL_PATH", "0"),
-        AREAL_IDLE_RAW_TRANSPORT=os.getenv("AREAL_IDLE_RAW_TRANSPORT", "0"),
-        AREAL_IDLE_PREEMPT_ALL=os.getenv("AREAL_IDLE_PREEMPT_ALL", "0"),
-        AREAL_IDLE_PREEMPT_FIRST=os.getenv("AREAL_IDLE_PREEMPT_FIRST", "0"),
+        AREAL_IDLE_CRITICAL_PATH=os.getenv(
+            "AREAL_IDLE_CRITICAL_PATH", "1" if shared else "0"
+        ),
+        AREAL_IDLE_RAW_TRANSPORT=os.getenv(
+            "AREAL_IDLE_RAW_TRANSPORT", "1" if shared else "0"
+        ),
+        AREAL_IDLE_PREEMPT_ALL=os.getenv(
+            "AREAL_IDLE_PREEMPT_ALL", "1" if shared else "0"
+        ),
+        AREAL_IDLE_PREEMPT_FIRST=os.getenv(
+            "AREAL_IDLE_PREEMPT_FIRST", "1" if shared else "0"
+        ),
         AREAL_IDLE_FULL_VERIFY=os.getenv("AREAL_IDLE_FULL_VERIFY", "0"),
         AREAL_IDLE_HELPER_VALIDATE=os.getenv("AREAL_IDLE_HELPER_VALIDATE", "0"),
         AREAL_IDLE_HELPER_LEAN=os.getenv("AREAL_IDLE_HELPER_LEAN", "0"),
@@ -466,14 +492,14 @@ def environment(shared):
             "AREAL_IDLE_SWITCH_MARGIN_SECONDS", "0"
         ),
         AREAL_IDLE_TRAINING="1"
-        if shared and os.getenv("AREAL_IDLE_TRAINING") == "1"
+        if shared and os.getenv("AREAL_IDLE_TRAINING", "1") == "1"
         else "0",
         AREAL_SHARED_DRAIN_SECONDS="0",
         AREAL_NPU_SHARE_PAUSE_KEEP="0",
         AREAL_ASCEND_KERNEL_WARMUP="1",
         AREAL_OVERLAP_TRAIN_RESTORE="1",
         AREAL_PARK_TRAIN_CACHE="1",
-        AREAL_NPU_DEVICE_TRACE="1",
+        AREAL_NPU_DEVICE_TRACE="0" if shared and not synchronized_device_trace else "1",
         EXPERIMENT_TASK_AFFINITY="0",
         HF_HUB_OFFLINE="1",
         HF_DATASETS_OFFLINE="1",
@@ -492,9 +518,30 @@ def environment(shared):
     if env["AREAL_TRAIN_PRIORITY_INFERENCE"] != "1":
         env["AREAL_ADAPTIVE_DRAIN"] = "0"
         env["AREAL_BATCH_DRAIN"] = "0"
-    for key in ("AREAL_IDLE_SWITCH_COST_SECONDS", "AREAL_IDLE_SWITCH_SPEEDUP"):
-        if shared and key in os.environ:
-            env[key] = os.environ[key]
+    if shared:
+        for key in ("AREAL_IDLE_SWITCH_COST_SECONDS", "AREAL_IDLE_SWITCH_SPEEDUP"):
+            if key in os.environ:
+                env[key] = os.environ[key]
+        # Shared defaults validated with both FSDP and Megatron. Explicit
+        # environment settings can still select an alternative policy.
+        for key, default in {
+            "AREAL_BULK_KV_INVENTORY": "1",
+            "AREAL_COALESCE_LEASE_RECEIPTS": "1",
+            "AREAL_ENTRY_LEASE_COHORTS": "0",
+            "AREAL_FAST_TERMINAL_GAE": "1",
+            "AREAL_FINAL_SEGMENT_DELIVERY": "1",
+            "AREAL_FULL_BUFFER_ENTRY": "1",
+            "AREAL_INTERNAL_TOKEN_IDS": "1",
+            "AREAL_LAZY_STANDBY": "1",
+            "AREAL_LOCAL_GRPO_UPDATE": "1",
+            "AREAL_OBSERVED_PUBLICATION_SLACK": "1",
+            "AREAL_PRIOR_ENTRY_WINDOW": "1",
+            "AREAL_READY_GROUP_GRACE": "1",
+            "AREAL_RESIDENT_EXPORT": "1",
+            "AREAL_REUSE_TRACE_FD": "1",
+            "AREAL_SHARE_PROXIMAL_FORWARD": "1",
+        }.items():
+            env[key] = os.getenv(key, default)
     return env
 
 
@@ -522,7 +569,9 @@ def docker_args(profile, settings, workspace, arm=None):
                     "shm_size",
                     "64g"
                     if arm in ("fixed", "colocated")
-                    or (arm == "latest" and os.getenv("AREAL_IDLE_TRAINING") == "1")
+                    or (
+                        arm == "latest" and os.getenv("AREAL_IDLE_TRAINING", "1") == "1"
+                    )
                     else "16g",
                 ),
             ),
@@ -540,7 +589,12 @@ def docker_args(profile, settings, workspace, arm=None):
     data = profile["datasets"][settings["rl"]]
     for split in ["train", "test"]:
         mounts.append((Path(data[split]), "/input/" + split + ".parquet", "ro"))
-    env = environment(arm == "latest")
+    env = environment(
+        arm == "latest",
+        synchronized_device_trace=settings.get(
+            "shared_synchronized_device_trace", True
+        ),
+    )
     if arm in ("fixed", "colocated"):
         env = {k: v for k, v in env.items() if not k.startswith("AREAL_")}
     env["AREAL_ADAPTIVE_CONCURRENCY"] = (
@@ -727,6 +781,9 @@ def main():
             "latest": opts.code_reward_scheduling,
         },
         engine=opts.engine,
+        shared_synchronized_device_trace=getattr(
+            opts, "shared_synchronized_device_trace", True
+        ),
         concurrency=opts.concurrency,
         max_head_offpolicyness=opts.max_head_offpolicyness,
         batches=opts.batches,
@@ -964,7 +1021,16 @@ def main():
             if common is None:
                 try:
                     common = host_context(
-                        kind, profile, settings, workspace, environment(True)
+                        kind,
+                        profile,
+                        settings,
+                        workspace,
+                        environment(
+                            True,
+                            synchronized_device_trace=settings[
+                                "shared_synchronized_device_trace"
+                            ],
+                        ),
                     )
                 except (IdentityUnavailable, OSError) as exc:
                     if opts.return_calibration_in or opts.return_calibration_out:

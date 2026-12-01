@@ -874,6 +874,60 @@ class PPOTrainer:
         self._training_inference_active = False
         request_trace.emit("training_inference_overlap_end")
 
+    def _use_observed_publication_slack(self, version):
+        if (
+            os.getenv("AREAL_OBSERVED_PUBLICATION_SLACK") != "1"
+            or getattr(self._idle_training, "_resident_update", None) is None
+            or not getattr(self.rollout, "_shared_held_for_training", False)
+            or getattr(self, "_training_inference_active", False)
+            or getattr(self.rollout, "_proxy_started", False)
+        ):
+            return
+        from areal.trainer.publication_slack import PublicationSlack
+
+        # Learner work is complete. Dedicated inference still owns the old
+        # version, and its ordinary admission/lease limits are still enforced.
+        manager = self.rollout.staleness_manager
+        width = self.config.train_dataset.batch_size
+        current = self.rollout.get_version()
+        target = (version + 1) * width
+        if (
+            width != manager.consumer_batch_size
+            or current + 1 != version
+            or target > (current + manager.max_staleness + 1) * width
+        ):
+            return
+        stats = manager.get_stats()
+        if not hasattr(self, "_observed_pub_slack"):
+            self._observed_pub_slack = PublicationSlack()
+        policy = self._observed_pub_slack
+        start = time.monotonic()
+        budget = policy.begin(version, target - stats.accepted, start)
+        if budget <= 0 or stats.running + stats.accepted < target:
+            return
+        deadline = start + budget
+        while True:
+            current_stats = manager.get_stats()
+            left = deadline - time.monotonic()
+            if (
+                left <= 0
+                or current_stats.accepted >= target
+                or current_stats.running + current_stats.accepted < target
+            ):
+                break
+            time.sleep(min(left, 0.025))
+        policy.last["hold"] = time.monotonic() - start
+        request_trace.emit(
+            "old_weight_admission_window",
+            version=current,
+            target=target,
+            before=stats.accepted,
+            after=current_stats.accepted,
+            budget=budget,
+            elapsed=policy.last["hold"],
+            samples=len(policy.samples),
+        )
+
     def _prepare_training_publication(
         self, allow_drain: bool, next_target: int | None = None
     ) -> None:
@@ -1041,7 +1095,24 @@ class PPOTrainer:
     def _publish_fixed_weights(self, new_version: int) -> None:
         if self._idle_training is not None:
             self._idle_publication_started = time.monotonic()
-        self.rollout.prepare_fixed_publication()
+        slack = getattr(self, "_observed_pub_slack", None)
+        already_waited = (
+            slack
+            and slack.last
+            and slack.last["version"] == new_version
+            and slack.last["hold"]
+        )
+        if (
+            os.getenv("AREAL_READY_GROUP_GRACE") == "1"
+            and not already_waited
+            and getattr(self._idle_training, "_resident_update", None) is not None
+            and not getattr(self, "_return_shared_inference", True)
+        ):
+            self.rollout.prepare_fixed_publication(
+                waiting_target=(new_version + 1) * self.config.train_dataset.batch_size
+            )
+        else:
+            self.rollout.prepare_fixed_publication()
         fixed_meta = self._fixed_weight_update_meta.with_version(new_version)
         returning = getattr(self, "_return_shared_inference", True)
         fixed_meta.npu_share_snapshot = returning
@@ -1051,6 +1122,8 @@ class PPOTrainer:
         self.actor.set_version(new_version)
         self.rollout.publish_fixed_version(new_version)
         self._return_fixed_ready_at = time.monotonic()
+        if hasattr(self, "_observed_pub_slack"):
+            self._observed_pub_slack.published(new_version, self._return_fixed_ready_at)
 
     def _finish_shared_weights(self, new_version: int) -> dict[str, float]:
         if not getattr(self, "_return_shared_inference", True):
@@ -1237,6 +1310,8 @@ class PPOTrainer:
                     group_size=config.gconfig.n_samples,
                     dynamic_bs=self.config.dynamic_bs,
                 )
+            if hasattr(self, "_observed_pub_slack"):
+                self._observed_pub_slack.ready(global_step + 1, time.monotonic())
             request_trace.emit("train_batch_answers_ready", batch=global_step + 1)
             prepare_seconds = time.perf_counter() - prepare_started
             # This signal does not touch actor state. The prior publication still
@@ -1318,56 +1393,114 @@ class PPOTrainer:
 
             if self._should_offload_actor and training_actor is self.actor:
                 self._onload_model(self.actor, role="actor")
-            if config.actor.should_compute_prox_logp():
+            compact = (
+                os.getenv("AREAL_LOCAL_GRPO_UPDATE", "0") == "1"
+                and self._uses_npu_share_pool
+                and self._idle_training is not None
+                and training_actor is self.actor
+                and len(getattr(training_actor, "workers", ())) == 1
+                and hasattr(training_actor, "_custom_function_call")
+                and config.actor.should_compute_prox_logp()
+                and self.critic is None
+                and self.ref is None
+                and not self.teachers
+                and config.memory_profiler is None
+                and os.getenv("AREAL_IDLE_MID_BATCH", "0") != "1"
+                and os.getenv("AREAL_IDLE_HELPER", "0") != "1"
+                and all(
+                    "input_ids" in row
+                    and not any(
+                        key.startswith(("pixel", "image", "video", "multi_modal"))
+                        for key in row
+                    )
+                    for row in rollout_batch
+                )
+            )
+            if compact:
+                self.saver.maybe_wait_for_staging()
+                with perf_tracer.trace_scope(
+                    "train.local_grpo_update", category=Category.COMPUTE
+                ):
+                    report = training_actor._custom_function_call(
+                        "local_grpo_update", rollout_batch, rpc_meta={"broadcast": True}
+                    )
+                if (
+                    not isinstance(report, list)
+                    or len(report) != len(rollout_batch)
+                    or not report
+                    or any(x != report[0] for x in report)
+                ):
+                    raise RuntimeError("Unexpected single-rank report dispatch")
+                report = report[0]
+                if report["rows"] != len(rollout_batch):
+                    raise RuntimeError(
+                        "Local GRPO worker did not process the complete batch"
+                    )
+                for key, field in (
+                    ("recompute_logp", "logp_s"),
+                    ("compute_advantage", "adv_s"),
+                    ("train_step", "ppo_s"),
+                ):
+                    stats_tracker.scalar(**{"timeperf/" + key: report[field]})
+                request_trace.emit(
+                    "local_grpo_update_complete", batch=global_step + 1, **report
+                )
+                training_actor.step_lr_scheduler()
+                training_actor.get_device_stats().log("ppo update")
+                # No intermediate handles were published. Original rollout handles
+                # and all auxiliary local tensors still undergo the usual cleanup.
+                adv_batch = []
+            else:
+                if config.actor.should_compute_prox_logp():
+                    with (
+                        stats_tracker.record_timing("recompute_logp"),
+                        perf_tracer.trace_scope(
+                            "train.recompute_logp",
+                            category=Category.COMPUTE,
+                            args={"global_step": global_step},
+                        ),
+                    ):
+                        prox_logps = training_actor.compute_logp(rollout_batch)
+                        for traj, logp in zip(rollout_batch, prox_logps):
+                            traj["prox_logp"] = logp
+                        training_actor.get_device_stats().log("recompute logp")
+
                 with (
-                    stats_tracker.record_timing("recompute_logp"),
+                    stats_tracker.record_timing("compute_advantage"),
                     perf_tracer.trace_scope(
-                        "train.recompute_logp",
+                        "train.compute_advantage",
                         category=Category.COMPUTE,
                         args={"global_step": global_step},
                     ),
                 ):
-                    prox_logps = training_actor.compute_logp(rollout_batch)
-                    for traj, logp in zip(rollout_batch, prox_logps):
-                        traj["prox_logp"] = logp
-                    training_actor.get_device_stats().log("recompute logp")
+                    adv_batch = training_actor.compute_advantages(rollout_batch)
+                    training_actor.get_device_stats().log("compute advantages")
 
-            with (
-                stats_tracker.record_timing("compute_advantage"),
-                perf_tracer.trace_scope(
-                    "train.compute_advantage",
-                    category=Category.COMPUTE,
-                    args={"global_step": global_step},
-                ),
-            ):
-                adv_batch = training_actor.compute_advantages(rollout_batch)
-                training_actor.get_device_stats().log("compute advantages")
+                # Wait for async checkpoint staging to complete before modifying parameters
+                self.saver.maybe_wait_for_staging()
 
-            # Wait for async checkpoint staging to complete before modifying parameters
-            self.saver.maybe_wait_for_staging()
+                if (
+                    config.memory_profiler is not None
+                    and global_step in config.memory_profiler.profile_steps
+                ):
+                    self.actor.start_memory_profile(config.memory_profiler.max_entries)
 
-            if (
-                config.memory_profiler is not None
-                and global_step in config.memory_profiler.profile_steps
-            ):
-                self.actor.start_memory_profile(config.memory_profiler.max_entries)
-
-            with (
-                stats_tracker.record_timing("train_step"),
-                perf_tracer.trace_scope(
-                    "train.ppo_update",
-                    category=Category.COMPUTE,
-                    args={"global_step": global_step},
-                ),
-            ):
-                if self._idle_training is not None:
-                    training_actor = self._idle_training.ppo_update(
-                        training_actor, adv_batch, global_step + 1
-                    )
-                else:
-                    training_actor.ppo_update(adv_batch)
-                training_actor.step_lr_scheduler()
-                training_actor.get_device_stats().log("ppo update")
+                with (
+                    stats_tracker.record_timing("train_step"),
+                    perf_tracer.trace_scope(
+                        "train.ppo_update",
+                        category=Category.COMPUTE,
+                        args={"global_step": global_step},
+                    ),
+                ):
+                    if self._idle_training is not None:
+                        training_actor = self._idle_training.ppo_update(
+                            training_actor, adv_batch, global_step + 1
+                        )
+                    else:
+                        training_actor.ppo_update(adv_batch)
+                    training_actor.step_lr_scheduler()
+                    training_actor.get_device_stats().log("ppo update")
 
             if self._idle_training is not None:
                 self._idle_training.finish(global_step + 1)
@@ -1421,8 +1554,9 @@ class PPOTrainer:
                     epoch=epoch, epoch_step=step, global_step=global_step
                 )
 
-            # pause inference for updating weights, save, and evaluation
-            self.rollout.pause()
+            late_pause = os.getenv("AREAL_OBSERVED_PUBLICATION_SLACK") == "1"
+            if not late_pause:
+                self.rollout.pause()
 
             # Actor already onloaded; engine-internal _offload_aware_context
             # calls in update_weights/save are no-ops.
@@ -1440,12 +1574,21 @@ class PPOTrainer:
                 if config.total_train_steps is not None
                 else max_steps,
             )
+            if late_pause:
+                if asymmetric and not final_step and not evaluation_due:
+                    self._use_observed_publication_slack(global_step + 1)
+                self.rollout.pause()
             idle_multi = self._idle_training is not None and self._idle_training.active
             if not idle_multi:
                 self._prepare_training_publication(
                     allow_drain=asymmetric and not final_step and not evaluation_due,
                     next_target=(global_step + 2) * config.train_dataset.batch_size,
                 )
+            if (
+                getattr(self._idle_training, "_resident_update", None) is not None
+                and self._return_shared_inference
+            ):
+                self._idle_training.materialize_resident(published=False)
             terminal_no_eval = asymmetric and final_step and not evaluation_due
             defer_tail = (
                 asymmetric
@@ -1455,6 +1598,8 @@ class PPOTrainer:
             )
             # Preserve cleanup-before-next-read ordering for the data service
             # before fixed publication opens the next main-loop batch read.
+            if defer_tail and hasattr(self._idle_training, "hold_for_next_layout"):
+                self._idle_training.hold_for_next_layout(global_step + 1)
             data_cleared = defer_tail and self.data_controller is not None
             if data_cleared:
                 self.data_controller.clear_batches()

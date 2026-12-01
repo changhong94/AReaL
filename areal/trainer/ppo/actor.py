@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import functools
+import os
 from typing import Any
 
 import torch
@@ -217,22 +218,40 @@ class PPOActor:
             values = torch.zeros_like(rewards)
         else:
             values = data["values"]
-        advantages_reversed = [
-            torch.zeros(bs, dtype=torch.float32, device=values.device)
-        ]
-        lastgaelam = 0
-        nextvalues = values[:, max_seqlen - 1] * seq_no_eos_mask
-        for t in reversed(range(max_seqlen - 1)):
-            delta = rewards[:, t] + self.discount * nextvalues - values[:, t]
-            newgaelam = delta + self.discount * self.gae_lambda * lastgaelam
+        # Opt-in equivalent reward-to-go for terminal-only, undiscounted GRPO.
+        # Keep the existing recurrence for critic, KL shaping, and other settings.
+        if (
+            os.getenv("AREAL_FAST_TERMINAL_GAE", "0") == "1"
+            and "values" not in data
+            and self.kl_ctl == 0.0
+            and self.discount == 1.0
+            and self.gae_lambda == 1.0
+            and rewards.dtype == torch.float32
+            and max_seqlen > 1
+        ):
+            if not getattr(self, "_reported_fast_terminal_gae", False):
+                logger.info("Using terminal-only masked reward-to-go fast path")
+                self._reported_fast_terminal_gae = True
+            masked = rewards[:, :-1] * loss_mask[:, :-1]
+            suffix = masked.flip((1,)).cumsum(1).flip((1,))
+            advantages = torch.nn.functional.pad(suffix, (0, 1))
+        else:
+            advantages_reversed = [
+                torch.zeros(bs, dtype=torch.float32, device=values.device)
+            ]
+            lastgaelam = 0
+            nextvalues = values[:, max_seqlen - 1] * seq_no_eos_mask
+            for t in reversed(range(max_seqlen - 1)):
+                delta = rewards[:, t] + self.discount * nextvalues - values[:, t]
+                newgaelam = delta + self.discount * self.gae_lambda * lastgaelam
 
-            # Skip tokens that do not contribute to the loss
-            mask = loss_mask[:, t]
-            nextvalues = nextvalues * (1 - mask) + values[:, t] * mask
-            lastgaelam = lastgaelam * (1 - mask) + newgaelam * mask
-            advantages_reversed.append(lastgaelam)
+                # Skip tokens that do not contribute to the loss
+                mask = loss_mask[:, t]
+                nextvalues = nextvalues * (1 - mask) + values[:, t] * mask
+                lastgaelam = lastgaelam * (1 - mask) + newgaelam * mask
+                advantages_reversed.append(lastgaelam)
 
-        advantages = torch.stack(advantages_reversed[::-1], dim=1)
+            advantages = torch.stack(advantages_reversed[::-1], dim=1)
         data["returns"] = advantages + values
 
         # Optionally perform advantage normalization.
@@ -251,16 +270,34 @@ class PPOActor:
 
     @trace_perf("ppo_actor.ppo_update", category="compute")
     @stats_tracker.scope_func_wrapper("ppo_actor")
-    def ppo_update(self, data: list[dict[str, Any]], accumulation=None) -> None:
+    def ppo_update(
+        self, data: list[dict[str, Any]], accumulation=None, *, shared_forward=False
+    ) -> None:
+        if shared_forward and (
+            accumulation is not None
+            or self.config.ppo_n_minibatches != 1
+            or not self.config.use_decoupled_loss
+            or not self.config.recompute_logprob
+            or self.config.prox_logp_method != PROX_LOGP_METHOD_RECOMPUTE
+        ):
+            raise ValueError(
+                "A shared proximal forward requires one unchanged optimizer version"
+            )
         if accumulation is not None and self.config.ppo_n_minibatches != 1:
             raise ValueError("Resumable PPO requires one original optimizer minibatch")
         batched_call(
-            functools.partial(self._ppo_update, accumulation=accumulation),
+            functools.partial(
+                self._ppo_update,
+                accumulation=accumulation,
+                shared_forward=shared_forward,
+            ),
             data,
             unpack=False,
         )
 
-    def _ppo_update(self, data: dict[str, Any], accumulation=None) -> None:
+    def _ppo_update(
+        self, data: dict[str, Any], accumulation=None, *, shared_forward=False
+    ) -> None:
         if accumulation is None or not accumulation.get("skip_statistics", False):
             attn_mask = data["attention_mask"]
             loss_mask = data["loss_mask"]
@@ -369,6 +406,7 @@ class PPOActor:
                         sapo_tau_pos=self.config.sapo_tau_pos,
                         sapo_tau_neg=self.config.sapo_tau_neg,
                         use_decoupled_loss=self.config.use_decoupled_loss,
+                        shared_forward=shared_forward,
                     ),
                     loss_weight_fn=lambda x: x["loss_mask"].count_nonzero(),
                     **(
@@ -484,13 +522,24 @@ def grpo_loss_fn(
     use_decoupled_loss: bool = False,
     vocab_min_logits: torch.Tensor | None = None,
     vocab_max_logits: torch.Tensor | None = None,
+    shared_forward: bool = False,
 ):
     """Loss function for actor step, all inputs should be splitted into
     pipeline micro batches, returns loss and logging stats."""
     old_logp = input_data["logprobs"]
     advantages = input_data["advantages"]
     loss_mask = input_data["loss_mask"].bool()
-    prox_logp_gt = input_data.get("prox_logp")  # Could be None if skipped
+    prox_logp_gt = input_data.get("prox_logp")
+    if shared_forward:
+        if (
+            prox_logp_gt is not None
+            or not use_decoupled_loss
+            or prox_logp_method != PROX_LOGP_METHOD_RECOMPUTE
+        ):
+            raise ValueError("Unexpected proximal mode or stale precomputed values")
+        # Every backprop microbatch precedes the sole optimizer step. The
+        # behavior policy remains the independently recorded rollout distribution.
+        prox_logp_gt = logprobs.detach()
 
     entropy = entropy.detach()
 
