@@ -804,7 +804,11 @@ class FSDPEngine(TrainEngine):
                 with save_timing("dram_ready", rank=self.rank):
                     snapshot = dram.wait()
                 if snapshot["scheduler"]["last_epoch"] != self.lr_scheduler.last_epoch:
-                    raise RuntimeError("Cannot save a stale DRAM generation")
+                    # Resident training may advance past the last standby copy.
+                    # A single live rank can stage the current model directly.
+                    if dist.get_world_size(self.cpu_group) != 1 or self.is_offload:
+                        raise RuntimeError("Cannot save a stale DRAM generation")
+                    use_dram = False
             except Exception as exc:
                 local_error = f"rank {self.rank}: {type(exc).__name__}: {exc}"
             errors = [None] * dist.get_world_size(self.cpu_group)
@@ -812,6 +816,7 @@ class FSDPEngine(TrainEngine):
                 dist.all_gather_object(errors, local_error, group=self.cpu_group)
             if any(errors):
                 raise RuntimeError(f"Async DRAM staging failed: {errors}")
+        if use_dram:
             state = {}
         else:
             with self._offload_aware_context():

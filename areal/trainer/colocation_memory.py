@@ -222,6 +222,37 @@ class ColocationMemoryPolicy:
                         decisions.append("inference_weights_cpu")
                     self._check(refreshed, required, "resident_train", decisions)
                     return
+            # Parked FSDP workspace is charged on remap. Measure its actual
+            # reusable blocks after remapping before reserving training growth.
+            if (
+                self.free(status) < needed
+                and actor.get("workspace_parked_bytes", 0)
+                and actor.get("training_forward_in_workspace", False)
+                and not actor.get("devices")
+                and os.getenv("AREAL_RESIDENT_BUDGET", "1") == "1"
+            ):
+                self._check(
+                    status,
+                    self.required(0, actor["restore_bytes"]),
+                    "train_restore",
+                    ["parked_actor_restore"],
+                )
+                restored = self._actor("restore")
+                if restored["restore_bytes"] or restored.get(
+                    "workspace_parked_bytes", 0
+                ):
+                    raise RuntimeError("Incomplete actor restore before train")
+                growth = self.required(
+                    self.config.train_workspace_gib,
+                    restored["future_optimizer_bytes"]
+                    + restored["gradient_bytes"]
+                    + restored.get("publication_workspace_bytes", 0),
+                )
+                incremental = growth - sum(self._resident_credits(restored))
+                self._check(
+                    restored, incremental, "train", ["verified_restored_workspace"]
+                )
+                return
             self._check(status, needed, "train", ["pressure_budget_verified"])
             self._actor("restore")
             return

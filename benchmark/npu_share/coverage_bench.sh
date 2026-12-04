@@ -72,7 +72,7 @@ declare -A matrix=(
     [C06]="math megatron 32 6   2 1 2 4096 0.4 2048 64"
     [E00]="math fsdp     16 6   2 1 0 4096 0.4 4096 64"
     [E04]="math megatron 16 3   2 1 0 2048 0.3 4096 64"
-    [E01]="math fsdp      1 1   2 1 1 1024 0.3 2048 64"
+    [E01]="math fsdp      1 1   2 1 1 2048 0.3 2048 64"
     [E02]="math fsdp     16 6   2 1 1 2048 0.4 2048 64"
     [E03]="math fsdp     16 6   2 1 3 2048 0.4 2048 64"
     [T01]="math fsdp     16 3   4 1 2 2048 0.4 4096 64"
@@ -90,7 +90,7 @@ declare -A matrix=(
     [W03]="math fsdp     16 6   2 1 2 4096 0.4 4096 64 1:1 graph 32 4"
     [W04]="math fsdp     16 6   2 1 2 2048 0.4 2048 64 1:1 graph 32 16"
     [W05]="math fsdp     16 6   2 1 2 4096 0.4 4096 64 1:1 graph 64 16"
-    [L01]="math fsdp     16 100 2 1 2 4096 0.4 4096 64"
+    [L01]="math fsdp     16 100 2 1 2 4096 0.4 4096 64 1:1 graph 32 4"
     [L02]="math megatron 32 100 2 1 2 2048 0.4 2048 64 1:1"
     [L03]="code megatron 16 100 2 1 2 4096 0.4 4096 64 1:1"
     [C07]="code fsdp     32 3   2 1 2 2048 0.4 2048 64"
@@ -228,7 +228,7 @@ failed=0
 echo "Coverage mode=$mode; cases=$selected; output=$output"
 for id in "${ids[@]}"; do
     case_parameters
-    cmd=(python3 "$runner" --profile "$profile" --workspace-root "$output" --arms "$arms"
+    cmd=(python3 "$runner" --no-synchronized-device-trace --profile "$profile" --workspace-root "$output" --arms "$arms"
          --rl "$rl" --engine "$engine" --concurrency "$concurrency"
          --batches "$batches" --npu-count "$npus" --inference-tp "$tp"
          --max-head-offpolicyness "$offpolicy"
