@@ -56,6 +56,11 @@ R001 已实现；采用收紧策略的共享整体收益已验证（最近独立
 | R031 | [部署校准与实测替代](optimizations/R031-local-deployment-calibration.zh.md)                            | 同机兼容布局复用；按指标记录来源、实测替代、失效与回退。                                                  |
 | R032 | [共享训练质量等价性验证](optimizations/R032-shared-training-quality.zh.md)                             | 计划中；质量研究开启全量恢复校验。                                                                        |
 | R033 | [层间图剩余长度预测：未采用的尝试](optimizations/R033-layerwise-length-forecast-negative-result.zh.md) | 仅影子验证；精度取舍与开销未解决，未证明 RL 净收益。                                                      |
+| R034 | RL 决策快照与暂停恢复                                                                                  | 实验工具，用于从保存的 RL 状态重放并比较策略决策。                                                        |
+| R035 | 运行时场景识别与策略选择                                                                               | 研究中，评估何时有足够的运行时证据切换到预先定义的策略。                                                  |
+
+[本轮 41 项配置的实测结果](report/full-nosync-dec03-results.md)记录了统一共享策略的表现。R034 和 R035
+均不计入这轮的性能收益。
 
 ## 维护规则
 
