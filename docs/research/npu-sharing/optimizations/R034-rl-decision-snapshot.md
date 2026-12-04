@@ -56,3 +56,52 @@ token, 152.930 s to write the checkpoint and 113.955 s from restore start to fir
 agreement for one model, request and device configuration. Restoration took longer than
 cold startup. Evidence: `/mnt/nvme2/warm-ttft-6r_30aq4/{host-times,events}`. R034 is an
 experimental tool excluded from the 41-case performance gains.
+
+## Porting the Docker runtime to a second host
+
+The Kuasar proposal and the implemented Docker path have different prerequisites. The
+Docker prototype uses runc, CRIU, the Ascend CRIU plugin and application-level CANN
+snapshot calls. It requires no gVisor runtime.
+
+On host 200 (Ascend 910B2, cards 6 and 7), Docker 24.0.7 had experimental checkpointing
+enabled, but its runtime could not find CRIU. The C01 image did export the four CANN
+process-snapshot calls. A CRIU binary copied from 118 required glibc 2.38 on a glibc
+2.34 host. The host-local CRIU 3.19 build ran with private copies of libbsd and libmd.
+Keep these libraries and the plugin scoped to the experimental runtime.
+
+Use a separate dockerd and containerd with their own socket, data and state roots, and a
+private mount namespace for the CRIU configuration and device view. The plugin
+enumerates device nodes, so restrict both its view and the devices passed to each
+container to the allocated physical NPUs and required management devices. Disable bridge
+and firewall management on the private daemon. Host 200 passed a CPU container
+checkpoint/restore with this setup. This checks the container layer only.
+
+The deployment root on 200 is `/mnt/nvme2/r034-native-67/`, with `d.sock` for the client
+and `logs/` for evidence. Use fresh per-branch copies of mutable external state when
+replaying a training job. Graph-mode trainer and rollout workers, weight versions and
+in-flight answers require a full-job acceptance test at the intended boundary.
+
+```sh
+docker -H unix:///mnt/nvme2/r034-native-67/d.sock info
+docker -H unix:///mnt/nvme2/r034-native-67/d.sock image ls
+```
+
+### Two-device acceptance on host 200
+
+The probe used a flattened filesystem from the C01 image (source ID `6deffddcf7fe`), an
+isolated device tree with real character nodes for cards 6 and 7, the three Ascend
+management devices, and the driver libraries. With device flags alone, opening either
+card returned EBUSY. The private daemon's privileged container could open both. It used
+`ASCEND_RT_VISIBLE_DEVICES=6,7` and verified the two visible device nodes before
+allocating. This setup is intended for trusted experimental workloads. Flattening an
+image requires supplying the entrypoint and environment explicitly.
+
+A single PyTorch process allocated a different tensor on each physical card, verified
+the two sums and retained host copies. CANN Lock and Backup succeeded once. Two
+sequential starts from the same Docker checkpoint each used an in-container helper to
+initialize both devices. Each restored process passed CANN Restore and Unlock, copied
+the host values back to the devices, verified sums of 78 and 90 after another operation
+and exited zero. The driver recorded PASS_TWO_RESTORES. Evidence in the deployment root:
+`probe/test.py`, `logs/npu-test-v2`, `logs/first.log` and `logs/second.log`. This
+validates the two-device runtime; a C01 batch-three fork still needs application-level
+state capture and separate branch outputs.
