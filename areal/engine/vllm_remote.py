@@ -432,6 +432,19 @@ class VLLMBackend:
         _env = self.build_server_env(os.environ, server_args)
 
         logger.info(f"Launching vLLM server with command: {' '.join(cmd)}")
+        if (
+            sys.platform.startswith("linux")
+            and _env.get("AREAL_AUTO_MEMORY") == "1"
+            and "VLLM_PORT" not in _env
+        ):
+            from areal.engine.vllm_ext.launch_ports import rendezvous_lease
+
+            with rendezvous_lease(server_args.get("port")) as (port, fd):
+                _env["VLLM_PORT"] = str(port)
+                logger.info("Reserved vLLM rendezvous port %d", port)
+                return subprocess.Popen(
+                    cmd, env=_env, stdout=sys.stdout, stderr=sys.stdout, pass_fds=(fd,)
+                )
         return subprocess.Popen(
             cmd,
             env=_env,
