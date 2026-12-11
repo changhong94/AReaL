@@ -1307,6 +1307,14 @@ class FSDPEngine(TrainEngine):
             )
             self._idle_reference_input = None
         stats = self.optimizer_step()
+        # Partial accumulations returned above. A retained actor can skip
+        # finish_train, so release dead gradients before the next budget check.
+        if (
+            getattr(self, "_adaptive_memory", None) is not None
+            and not self.config.fsdp.per_layer_optim_step
+            and stats["update_successful"]
+        ):
+            self.optimizer_zero_grad()
         stats["num_micro_batches"] = len(mb_list.mbs)
         return stats
 
