@@ -109,12 +109,12 @@ def main():
         print("CHECKED", counts, config.npu_share, flush=True)
         return
     kwargs = dict(
-        reward_fn="areal.reward.gsm8k.gsm8k_reward_fn"
+        reward_fn=SETTINGS["math_reward"]
         if SETTINGS["rl"] == "math"
         else "code_reward.grade",
         gconfig=config.gconfig,
         tokenizer=config.tokenizer_path,
-        enable_thinking=False,
+        enable_thinking=SETTINGS["enable_thinking"],
     )
     event("initialize.begin")
     with PPOTrainer(config, train_dataset=train, valid_dataset=valid) as trainer:

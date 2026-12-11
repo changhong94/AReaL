@@ -263,6 +263,9 @@ def rebalance(controller, version, route, engines, overhead, source, target):
                         dict(transfer, source=rank == source),
                     )
                 )
+            if any("rejected" in result for result in preparation):
+                request_trace.emit("kv_rebalance_skip", reason="target_staging_budget")
+                return  # finally discards staged shards and unfreezes the source
             with ThreadPoolExecutor(max_workers=2) as executor:
                 jobs = [
                     executor.submit(

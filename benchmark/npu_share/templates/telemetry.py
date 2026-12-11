@@ -9,6 +9,9 @@ from pathlib import Path
 
 
 def parse_info(raw):
+    if "Ascend910" in raw:
+        from matrix_a3 import parse
+        return parse(raw)
     devices = {}
     processes = []
     current = None
@@ -93,7 +96,7 @@ def sampler(folder, done, devices=(1, 2)):
                     row = query(["npu-smi", "info"])
                     row["devices"], row["processes"] = parse_info(row["stdout"])
                     row["parse_ok"] = (
-                        row["returncode"] == 0 and len(row["devices"]) == 8
+                        row["returncode"] == 0 and set(map(str, devices)) <= row["devices"].keys()
                     )
                 except Exception as e:
                     row = {"start": time.time(), "error": repr(e), "parse_ok": False}

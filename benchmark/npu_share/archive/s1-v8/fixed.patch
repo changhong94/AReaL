@@ -1,0 +1,48 @@
+--- a/areal/engine/fsdp_engine.py
++++ b/areal/engine/fsdp_engine.py
+@@ -759,7 +759,10 @@
+                 inputs.update(tree_kwargs)
+                 tree_attn_keys = list(tree_kwargs.keys())
+ 
+-            with trace_scope("fsdp_engine.forward"):
++            from contextlib import nullcontext as no_staging
++            from areal.engine.stage_activations import stage_activations
++            staging = no_staging() if forward_only else stage_activations(self.model_config.hidden_size, self.logger)
++            with staging, trace_scope("fsdp_engine.forward"):
+                 outputs = self.model(**inputs)
+             logits = outputs.logits.squeeze(0)
+ 
+@@ -770,6 +773,8 @@
+             ctx_dict = ctx.to_dict()
+             loss = process_output_fn(logits, ctx_dict)
+ 
++            # Autograd owns saved values. Drop the full vocabulary output before recomputation.
++            del outputs, logits
+             if not forward_only and loss is not None:
+                 with trace_scope("fsdp_engine.backward"):
+                     loss.backward()
+--- /dev/null
++++ b/areal/engine/stage_activations.py
+@@ -0,0 +1,22 @@
++from contextlib import contextmanager
++import torch
++
++@contextmanager
++def stage_activations(hidden_size, logger, device_type="npu"):
++    moved = 0
++    def pack(t):
++        nonlocal moved
++        if (type(t) is torch.Tensor and t.device.type == device_type and
++            t.ndim == 3 and t.shape[-1] == hidden_size and t.requires_grad and
++            not t.is_leaf and t.is_contiguous() and t.is_floating_point()):
++            moved += t.numel() * t.element_size()
++            return t.device, t.detach().to("cpu", copy=True)
++        return t.detach()
++    def unpack(item):
++        if isinstance(item, tuple):
++            device, value = item
++            return value.to(device)
++        return item
++    with torch.autograd.graph.saved_tensors_hooks(pack, unpack):
++        yield
++    logger.info("CHECKPOINT_HOST_SAVED_BYTES %d", moved)

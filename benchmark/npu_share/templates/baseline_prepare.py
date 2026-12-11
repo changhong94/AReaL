@@ -79,7 +79,7 @@ dataset = get_custom_dataset("train", validated.train_dataset, tokenizer)
 assert len(dataset) == settings["questions"]
 prompt_hashes = []
 for row in dataset:
-    ids = default_get_input_ids_fn(row["messages"], tokenizer, False)
+    ids = default_get_input_ids_fn(row["messages"], tokenizer, settings["enable_thinking"])
     prompt_hashes.append(hashlib.sha256(json.dumps(ids).encode()).hexdigest())
 (root / arm / "input-token-hashes.json").write_text(json.dumps(prompt_hashes))
 expected_path = root / "expected-input-token-hashes.json"

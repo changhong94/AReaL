@@ -431,6 +431,33 @@ def gather_logprobs(
     return _chunked_gather_logprobs(logits, labels, temperature, chunk_size)
 
 
+class _ChunkedTokenStatistics(torch.autograd.Function):
+    """Rematerialize each token chunk during first-order policy-gradient backward."""
+
+    @staticmethod
+    def forward(ctx, logits, labels, temperature, chunk_size):
+        ctx.save_for_backward(logits, labels)
+        ctx.temperature = temperature
+        ctx.chunk_size = chunk_size
+        return _chunked_gather_logprobs_entropy(logits, labels, temperature, chunk_size)
+
+    @staticmethod
+    def backward(ctx, grad_logp, grad_entropy):
+        logits, labels = ctx.saved_tensors
+        grad = torch.empty_like(logits)
+        for start in range(0, logits.size(0), ctx.chunk_size):
+            sl = slice(start, start + ctx.chunk_size)
+            # Use the same FP32 operations and cast order as the reference.
+            with torch.enable_grad():
+                part = logits[sl].detach().requires_grad_()
+                lp, ent = _gather_logprobs_entropy(part, labels[sl], ctx.temperature)
+                (chunk_grad,) = torch.autograd.grad(
+                    (lp, ent), part, (grad_logp[sl], grad_entropy[sl])
+                )
+            grad[sl].copy_(chunk_grad)
+        return grad, None, None, None
+
+
 def gather_logprobs_entropy(
     logits: torch.Tensor,
     labels: torch.Tensor,
@@ -466,4 +493,6 @@ def gather_logprobs_entropy(
         )
         return _chunked_apply(fn, logits, labels, chunk_size)
 
+    if logits.device.type == "npu" and logits.ndim == 2 and logits.requires_grad and torch.is_grad_enabled() and logits.shape[0] > chunk_size:
+        return _ChunkedTokenStatistics.apply(logits, labels, temperature, chunk_size)
     return _chunked_gather_logprobs_entropy(logits, labels, temperature, chunk_size)

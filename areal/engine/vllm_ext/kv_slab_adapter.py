@@ -177,14 +177,15 @@ def install_kv_slab() -> None:
             or parallel.distributed_executor_backend not in ("uni", "mp")
             or parallel.pipeline_parallel_size != 1
             or parallel.data_parallel_size != 1
-            or config.model_config.hf_config.model_type != "qwen2"
             or config.cache_config.cache_dtype != "auto"
             or len(cache_config.kv_cache_groups) != 1
             or type(cache_config.kv_cache_groups[0].kv_cache_spec)
             is not FullAttentionSpec
+            or getattr(cache_config.kv_cache_groups[0].kv_cache_spec, "sliding_window", None) is not None
+            or getattr(cache_config.kv_cache_groups[0].kv_cache_spec, "attention_chunk_size", None) is not None
         ):
             raise ValueError(
-                "KV slabs require uni/mp Qwen2 full attention, "
+                "KV slabs require uni/mp and a single full-attention KV group without windowing or chunking, "
                 "native KV dtype, no prefix cache/sleep/speculation/KV transfer"
             )
         if not config.model_config.enforce_eager:

@@ -498,7 +498,7 @@ def environment(shared, *, synchronized_device_trace=True):
         AREAL_NPU_SHARE_PAUSE_KEEP="0",
         AREAL_ASCEND_KERNEL_WARMUP="1",
         AREAL_OVERLAP_TRAIN_RESTORE="1",
-        AREAL_PARK_TRAIN_CACHE="1",
+        AREAL_PARK_TRAIN_CACHE="0",
         AREAL_NPU_DEVICE_TRACE="0" if shared and not synchronized_device_trace else "1",
         EXPERIMENT_TASK_AFFINITY="0",
         HF_HUB_OFFLINE="1",
@@ -635,6 +635,8 @@ def docker_args(profile, settings, workspace, arm=None):
             ASCEND_RT_VISIBLE_DEVICES=",".join(map(str, profile["devices"])),
             AREAL_REQUEST_TRACE_DIR="/run-output/request-events",
         )
+    if not arm:
+        mounts.append((Path(profile["driver"]), profile["driver"], "ro"))
     if settings["rl"] == "code":
         c = profile["code"]
         mounts += [
@@ -671,11 +673,15 @@ def docker_args(profile, settings, workspace, arm=None):
         + "; set -eu; "
     )
     setup += "export PATH=" + shlex.quote(str(Path(spec["python"]).parent)) + ":$PATH; "
+    setup += "export LD_LIBRARY_PATH=/usr/local/Ascend/driver/lib64/common:/usr/local/Ascend/driver/lib64/driver:$LD_LIBRARY_PATH; "
     return args, setup
 
 
 def validate_idle_devices(raw, devices, processes, selected):
     """Require explicit idle evidence for every selected device on shared hosts."""
+    if "Ascend910" in raw:
+        from matrix_a3 import validate_idle
+        return validate_idle(raw,devices,processes,selected)
     selected = {str(device) for device in selected}
     idle = set(re.findall(r"No running processes found in NPU\s+(\d+)\b", raw))
     busy = {str(process["device"]) for process in processes}
@@ -799,7 +805,9 @@ def main():
         questions=opts.batch_size * opts.batches,
         repeat_code_questions=profile.get("repeat_code_questions", False),
         seed=1,
-        max_new_tokens=1024,
+        max_new_tokens=profile["max_new_tokens"],
+        enable_thinking=True,
+        math_reward=profile["math_reward"],
         timezone=profile.get("timezone", "UTC"),
         created=stamp,
         timeout=opts.timeout or max(3600, opts.batches * 600),
@@ -865,7 +873,7 @@ def main():
             for a in arms
         }
         write_json(workspace / "settings.json", settings)
-        if not opts.prepare_only:
+        if not opts.prepare_only and opts.shared_synchronized_device_trace:
             command([profile["plot_python"], "-c", "import matplotlib, numpy, PIL"])
         progress.set("Freezing source and benchmark configuration")
         shutil.copytree(

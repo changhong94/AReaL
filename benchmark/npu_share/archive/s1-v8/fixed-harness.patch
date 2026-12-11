@@ -1,0 +1,11 @@
+--- a/run_bench.py
++++ b/run_bench.py
+@@ -498,7 +498,7 @@
+         AREAL_NPU_SHARE_PAUSE_KEEP="0",
+         AREAL_ASCEND_KERNEL_WARMUP="1",
+         AREAL_OVERLAP_TRAIN_RESTORE="1",
+-        AREAL_PARK_TRAIN_CACHE="0",
++        AREAL_PARK_TRAIN_CACHE="1",
+         AREAL_NPU_DEVICE_TRACE="0" if shared and not synchronized_device_trace else "1",
+         EXPERIMENT_TASK_AFFINITY="0",
+         HF_HUB_OFFLINE="1",

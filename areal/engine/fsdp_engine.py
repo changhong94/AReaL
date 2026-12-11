@@ -217,6 +217,13 @@ def _prepare_multimodal_forward_inputs(
     _drop_multimodal_payloads(mb)
 
 
+def _on_demand_pre_backward(original):
+    def pre_backward(default_prefetch, *args):
+        return original(False, *args)
+
+    return pre_backward
+
+
 class FSDPEngine(TrainEngine):
     def __init__(self, config: TrainEngineConfig):
         self.config = config
@@ -401,6 +408,22 @@ class FSDPEngine(TrainEngine):
             )
             with self._adaptive_backend.allocation_scope("actor_weights"):
                 self._initialize_impl(addr, ft_spec, *args, **kwargs)
+            # In the shared allocator, gathering the next layer early can exceed
+            # capacity while backward still owns the current layer's buffers.
+            # Keep FSDP's required unshard and wait; suppress only speculation.
+            from torch.distributed.fsdp import FSDPModule
+
+            groups = set()
+            for module in self.model.modules():
+                if isinstance(module, FSDPModule):
+                    group = module._get_fsdp_state()._fsdp_param_group
+                    if group is not None:
+                        groups.add(group)
+            if not groups:
+                raise RuntimeError("Expected sharded actor parameter groups")
+            for group in groups:
+                group.pre_backward = _on_demand_pre_backward(group.pre_backward)
+            self.logger.info("On-demand backward unshard enabled for %d groups", len(groups))
             self.colocation_memory("status")
         else:
             self._initialize_impl(addr, ft_spec, *args, **kwargs)
@@ -1036,9 +1059,25 @@ class FSDPEngine(TrainEngine):
             # Checkpoint recomputation and its original forward can reuse the
             # same transient cache. Keep forward-only and optimizer paths out.
             with forward_autograd_scope, forward_scope:
-                with trace_scope("fsdp_engine.forward"):
+                from contextlib import nullcontext as no_staging
+                from areal.engine.stage_activations import stage_activations
+                staging = no_staging() if forward_only else stage_activations(self.model_config.hidden_size, self.logger)
+                with staging, trace_scope("fsdp_engine.forward"):
                     outputs = self.model(**inputs)
                 logits = outputs.logits.squeeze(0)
+                if not forward_only and logits.requires_grad and backend is not None and backend.workspace is None:
+                    # The operator workspace allocator needs physical memory. Once
+                    # the policy loss has returned its logits gradient, its chunk
+                    # temporaries are dead, before the projection backward matmul.
+                    def release_before_projection(grad):
+                        free_before = torch.npu.mem_get_info()[0]
+                        backend.clear_cache()
+                        free_after = torch.npu.mem_get_info()[0]
+                        if mb_index == 0:
+                            self.logger.info("PROJECTION_BACKWARD_HEADROOM free_before=%d free_after=%d", free_before, free_after)
+                        return grad
+
+                    logits.register_hook(release_before_projection)
                 record_training_memory(
                     "after_forward", mb_index, diagnostic_backend, logits
                 )
@@ -1059,6 +1098,8 @@ class FSDPEngine(TrainEngine):
                     "after_loss", mb_index, diagnostic_backend, logits
                 )
 
+                # Autograd owns saved values. Drop the full vocabulary output before recomputation.
+                del outputs, logits
                 if not forward_only and loss is not None:
                     workspace = getattr(
                         getattr(self, "_adaptive_backend", None), "workspace", None
@@ -1077,9 +1118,22 @@ class FSDPEngine(TrainEngine):
                         else nullcontext()
                     )
                     with autograd_scope, scope, trace_scope("fsdp_engine.backward"):
-                        loss.backward()
+                        try:
+                            loss.backward()
+                        except RuntimeError as error:
+                            tb = error.__traceback__
+                            while tb:
+                                frame = tb.tb_frame
+                                if frame.f_code.co_name == "allocate":
+                                    vals = frame.f_locals
+                                    self.logger.error("Backward allocation failure: size=%s dtype=%s device=%s",
+                                                      vals.get("size"), vals.get("dtype"), vals.get("device"))
+                                tb = tb.tb_next
+                            self.logger.error("Backward allocator state: free_total=%s allocated=%s reserved=%s",
+                                              torch.npu.mem_get_info(), torch.npu.memory_allocated(), torch.npu.memory_reserved())
+                            raise
                     record_training_memory(
-                        "after_backward", mb_index, diagnostic_backend, logits
+                        "after_backward", mb_index, diagnostic_backend
                     )
             record_training_memory("after_pool_exit", mb_index, diagnostic_backend)
 

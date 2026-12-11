@@ -175,7 +175,7 @@ def _worker_operation(worker, action, data, tp_rank, tp_size):
             size > 64 * 1024**2
             or torch.npu.mem_get_info()[0] < 2 * size + pool.reserve_bytes
         ):
-            raise MemoryError("Insufficient staging headroom")
+            return dict(rejected="source_staging_budget")
         torch.npu.synchronize()
         started = time.perf_counter()
         if paused_export:
@@ -217,7 +217,7 @@ def _worker_operation(worker, action, data, tp_rank, tp_size):
                     ticket in staging
                     or torch.npu.mem_get_info()[0] < 2 * size + pool.reserve_bytes
                 ):
-                    if data.get("retained_transaction") and ticket not in staging:
+                    if ticket not in staging:
                         return dict(rejected="insufficient_target_staging_headroom")
                     raise RuntimeError("Insufficient target staging headroom")
                 staging[ticket] = torch.empty(
@@ -362,6 +362,8 @@ def install():
             except Exception:
                 frozen.pop(request.request_id, None)
                 raise
+            if "rejected" in result:
+                return dict(skipped="source_staging_budget")
             return dict(
                 result,
                 computed=computed,

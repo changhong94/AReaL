@@ -150,7 +150,25 @@ class ColocationMemoryPolicy:
         )
         return backward, min(int(self.config.train_workspace_gib * GIB), forward_pool)
 
+    def _evacuate_idle_inference_weights(self):
+        before = self._rollout()
+        dynamic = before.get("dynamic_kv", {})
+        resident = before["resident_bytes"]["weights"]
+        if not resident or dynamic.get("paused") or dynamic.get("live_blocks", 0) > 1:
+            return
+        # offload requires the worker's idle proof, preserves weights on host,
+        # and uses the existing restore protocol before admission reopens.
+        after = self._rollout("offload")
+        if after["resident_bytes"]["weights"] or after["restore_bytes"] < resident:
+            raise RuntimeError("Incomplete inference weight backup before training")
+        self.log("TRAIN_HEADROOM " + json.dumps({
+            "weight_bytes_evacuated": resident,
+            "free_before": before["free_bytes"], "free_after": after["free_bytes"],
+        }))
+
     def train(self, resident=False):
+        if resident:
+            self._evacuate_idle_inference_weights()
         actor = self._actor()
         needed = self.required(
             self.config.train_workspace_gib,

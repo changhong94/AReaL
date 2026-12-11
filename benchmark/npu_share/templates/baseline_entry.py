@@ -43,12 +43,12 @@ def main():
             if settings["rl"] == "math"
             else "baseline_code_workflow.CodeRLVRWorkflow",
             workflow_kwargs=dict(
-                reward_fn="areal.reward.gsm8k.gsm8k_reward_fn"
+                reward_fn=settings["math_reward"]
                 if settings["rl"] == "math"
                 else "code_reward.grade",
                 gconfig=config.gconfig,
                 tokenizer=config.tokenizer_path,
-                enable_thinking=False,
+                enable_thinking=settings["enable_thinking"],
             ),
             eval_workflow=None,
         )

@@ -73,7 +73,7 @@ for split, count in [("train", s["questions"]), ("test", 16)]:
         expected = [
             hashlib.sha256(
                 json.dumps(
-                    default_get_input_ids_fn(row["messages"], tokenizer, False)
+                    default_get_input_ids_fn(row["messages"], tokenizer, s["enable_thinking"])
                 ).encode()
             ).hexdigest()
             for row in actual
@@ -110,7 +110,7 @@ for arm in s.get("arms", ["fixed", "latest"]):
         c["actor"]["mb_spec"]["max_tokens_per_mb"] = s["max_tokens_per_mb"]
     c["actor"]["weight_update_mode"] = "disk" if shared else "xccl"
     c["gconfig"].update(
-        n_samples=s["answers"], max_new_tokens=s["max_new_tokens"], max_tokens=4096
+        n_samples=s["answers"], max_new_tokens=s["max_new_tokens"], max_tokens=s["max_model_len"]
     )
     c["rollout"].update(
         backend=f"vllm:d{shared_instances if shared else instances}p1t{inference_tp}",
@@ -146,6 +146,7 @@ for arm in s.get("arms", ["fixed", "latest"]):
             batch_size=s["batch_size"] if split == "train" else 4,
             max_length=2048,
         )
+    c["train_dataset"]["shuffle"] = False  # Input order is frozen and pre-shuffled.
     c["perf_tracer"].update(enabled=True)
     c["perf_tracer"]["session_tracer"]["enabled"] = True
     try:
