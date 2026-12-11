@@ -453,7 +453,10 @@ class PPOTrainer:
                 logger.info,
                 self.actor_alloc.world_size,
             )
-            self._memory_policy.initial_inference(config.vllm.gpu_memory_utilization)
+            self._memory_policy.initial_inference(
+                config.vllm.gpu_memory_utilization,
+                inference_tp=self.rollout_alloc.parallel.tp_size,
+            )
         self.rollout = self._init_rollout(
             config.rollout, is_eval=False, lora_path=initial_lora_path
         )
@@ -816,6 +819,8 @@ class PPOTrainer:
         if not (
             self._uses_npu_share_pool
             and os.getenv("AREAL_PARK_TRAIN_CACHE", "0") == "1"
+            and getattr(getattr(self, "_memory_policy", None), "protected", False)
+            is not True
             and os.getenv("AREAL_OVERLAP_TRAIN_RESTORE", "0") == "1"
         ):
             return

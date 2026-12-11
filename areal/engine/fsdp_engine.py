@@ -217,6 +217,13 @@ def _prepare_multimodal_forward_inputs(
     _drop_multimodal_payloads(mb)
 
 
+def _on_demand_pre_backward(original):
+    def pre_backward(default_prefetch, *args):
+        return original(False, *args)
+
+    return pre_backward
+
+
 class FSDPEngine(TrainEngine):
     def __init__(self, config: TrainEngineConfig):
         self.config = config
@@ -711,6 +718,12 @@ class FSDPEngine(TrainEngine):
         if meta.colocate_mode and meta.colocate_stage == 1 and meta.type == "disk":
             context = nullcontext()
         with context:
+            if (
+                meta.type != "disk"
+                or not meta.colocate_mode
+                or meta.colocate_stage == 0
+            ):
+                self._check_allocation_stage("publication")
             if meta.type == "xccl":
                 assert self.weight_update_group_initialized
                 self._update_weights_from_distributed(meta)
@@ -941,6 +954,64 @@ class FSDPEngine(TrainEngine):
         assert self.optimizer is not None
         self.optimizer.zero_grad()
 
+    def _install_memory_protection(self, profile):
+        if getattr(self, "_protected_training", False):
+            raise RuntimeError("Memory profile already installed")
+        if not (profile["resident"] or profile["projection"]):
+            return
+        backend = self._adaptive_backend
+        workspace = getattr(backend, "workspace", None)
+        if workspace is not None:
+            workspace.check()
+            if workspace.parked or "actor_workspace" in backend.pools:
+                raise RuntimeError("Cannot change active training workspace")
+        # In the shared allocator, gathering the next layer early can exceed
+        # capacity while backward still owns the current layer's buffers.
+        # Keep FSDP's required unshard and wait; suppress only speculation.
+        from torch.distributed.fsdp import FSDPModule
+
+        groups = set()
+        for module in self.model.modules():
+            if isinstance(module, FSDPModule):
+                group = module._get_fsdp_state()._fsdp_param_group
+                if group is not None:
+                    groups.add(group)
+        if not groups:
+            raise RuntimeError("Expected sharded actor parameter groups")
+        for group in groups:
+            group.pre_backward = _on_demand_pre_backward(group.pre_backward)
+        self.logger.info(
+            "On-demand backward unshard enabled for %d groups", len(groups)
+        )
+        backend.workspace = None
+        backend.training_forward_in_workspace = False
+        self._protected_training = True
+        if profile["resident"]:
+            self._phase_limits = profile["limits"]
+        self.logger.info("FSDP_MEMORY_PROTECTION %s", profile)
+
+    def _check_allocation_stage(self, stage):
+        limits = getattr(self, "_phase_limits", None)
+        if limits is None:
+            return
+        from areal.engine.phase_budget import stage_limit
+
+        status = self.colocation_memory("status")
+        need, free = stage_limit(stage, status, limits)
+        if need > free:
+            status = self.colocation_memory("release_cache")
+            need, free = stage_limit(stage, status, limits)
+        reports = [None] * dist.get_world_size(self.cpu_group)
+        dist.all_gather_object(
+            reports, (self.rank, stage, need, free), group=self.cpu_group
+        )
+        if self.rank == 0:
+            self.logger.info("FSDP_ALLOCATION_STAGE %s", reports)
+        if any(
+            s != stage or required > available for _, s, required, available in reports
+        ):
+            raise RuntimeError(f"FSDP allocation budget rejected {stage}: {reports}")
+
     def optimizer_step(self):
         self.wait_shared_snapshot()
         memory = getattr(self, "_adaptive_memory", None)
@@ -974,6 +1045,7 @@ class FSDPEngine(TrainEngine):
                     if memory is not None
                     else nullcontext()
                 )
+                self._check_allocation_stage("optimizer")
                 with scope:
                     self.optimizer.step()
             update_successful = True
@@ -1035,8 +1107,19 @@ class FSDPEngine(TrainEngine):
             )
             # Checkpoint recomputation and its original forward can reuse the
             # same transient cache. Keep forward-only and optimizer paths out.
+            protected = not forward_only and getattr(self, "_protected_training", False)
+            if protected:
+                from areal.engine.stage_activations import stage_activations
+                from areal.utils.functional.vocab_parallel import (
+                    rematerialize_token_statistics,
+                )
+
+                staging = stage_activations(self.model_config.hidden_size, self.logger)
             with forward_autograd_scope, forward_scope:
-                with trace_scope("fsdp_engine.forward"):
+                with (
+                    staging if protected else nullcontext(),
+                    trace_scope("fsdp_engine.forward"),
+                ):
                     outputs = self.model(**inputs)
                 logits = outputs.logits.squeeze(0)
                 record_training_memory(
@@ -1049,7 +1132,18 @@ class FSDPEngine(TrainEngine):
 
                 ctx_dict = ctx.to_dict()
                 try:
-                    loss = process_output_fn(logits, ctx_dict)
+                    if protected:
+                        if logits.requires_grad:
+
+                            def release_before_projection(grad):
+                                backend.clear_cache()
+                                return grad
+
+                            logits.register_hook(release_before_projection)
+                        with rematerialize_token_statistics():
+                            loss = process_output_fn(logits, ctx_dict)
+                    else:
+                        loss = process_output_fn(logits, ctx_dict)
                 except Exception:
                     record_training_memory(
                         "loss_exception", mb_index, diagnostic_backend, logits
@@ -1076,10 +1170,15 @@ class FSDPEngine(TrainEngine):
                         if workspace is not None and not unified_workspace
                         else nullcontext()
                     )
+                    if protected:
+                        del outputs, logits
                     with autograd_scope, scope, trace_scope("fsdp_engine.backward"):
                         loss.backward()
                     record_training_memory(
-                        "after_backward", mb_index, diagnostic_backend, logits
+                        "after_backward",
+                        mb_index,
+                        diagnostic_backend,
+                        None if protected else logits,
                     )
             record_training_memory("after_pool_exit", mb_index, diagnostic_backend)
 
@@ -1098,6 +1197,7 @@ class FSDPEngine(TrainEngine):
                 "Resumable accumulation cannot use per-layer optimizer steps"
             )
 
+        self._check_allocation_stage("forward_backward")
         input_batched, _ = self._normalize_batch_input(input_)
 
         # Step 1: Prepare micro-batches
@@ -1325,12 +1425,17 @@ class FSDPEngine(TrainEngine):
         if self.is_offload or getattr(self, "_optimizer_prewarm", None) is not None:
             return
         self.wait_shared_snapshot()
+        if getattr(self, "_phase_limits", None) is not None:
+            return
         self._optimizer_prewarm = OptimizerPrewarm(
             self.optimizer, self._adaptive_backend, reserve_bytes, device_budget_bytes
         )
 
     def colocation_memory(
-        self, action: str = "status", target_free_bytes: int | None = None
+        self,
+        action: str = "status",
+        target_free_bytes: int | None = None,
+        memory_protection=None,
     ) -> dict:
         self.wait_shared_snapshot()
         memory = getattr(self, "_adaptive_memory", None)
@@ -1346,6 +1451,8 @@ class FSDPEngine(TrainEngine):
             "reclaim",
         }:
             raise ValueError("Unsupported actor memory action")
+        if memory_protection is not None:
+            self._install_memory_protection(memory_protection)
         workspace = getattr(self._adaptive_backend, "workspace", None)
         if workspace is not None:
             workspace.check()
@@ -1428,6 +1535,19 @@ class FSDPEngine(TrainEngine):
         def local(p):
             return p.to_local() if isinstance(p, DTensor) else p
 
+        if not hasattr(self, "_memory_model_bytes"):
+            width = torch.empty((), dtype=self._compute_dtype()).element_size()
+            self._memory_model_bytes = sum(p.numel() for p in params) * width
+            tokens = self.config.mb_spec.max_tokens_per_mb or 0
+            self._memory_logits_bytes = tokens * self.model_config.vocab_size * width
+        status["fsdp_model_bytes"] = self._memory_model_bytes
+        status["fsdp_logits_bytes"] = self._memory_logits_bytes
+        if getattr(self, "_phase_limits", None) is not None:
+            status["missing_gradient_bytes"] = sum(
+                local(p).numel() * local(p).element_size()
+                for p in params
+                if p.requires_grad and p.grad is None
+            )
         status["gradient_bytes"] = sum(
             local(p).numel() * local(p).element_size()
             for p in params
@@ -2475,9 +2595,9 @@ class FSDPEngine(TrainEngine):
                     version,
                     parameters,
                     dtype,
-                    lambda value: value.to(dtype)
-                    if value.is_floating_point()
-                    else value,
+                    lambda value: (
+                        value.to(dtype) if value.is_floating_point() else value
+                    ),
                 )
             except Exception as exc:
                 error[0] = f"{type(exc).__name__}: {exc}"

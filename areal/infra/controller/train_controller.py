@@ -756,12 +756,15 @@ class TrainController:
         action: str = "status",
         target_free_bytes: int | None = None,
         device_rank: int | None = None,
+        memory_protection=None,
     ) -> dict:
         kwargs = (
             {}
             if target_free_bytes is None
             else {"target_free_bytes": target_free_bytes}
         )
+        if memory_protection is not None:
+            kwargs["memory_protection"] = memory_protection
         if device_rank is not None:
             worker = self.workers[device_rank]
             return run_async_task(

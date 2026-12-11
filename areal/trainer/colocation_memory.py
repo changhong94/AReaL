@@ -51,6 +51,8 @@ class ColocationMemoryPolicy:
         self.actor = actor
         self.rollout = rollout
         self.log = log
+        self.resident_pressure = False
+        self.projection_pressure = False
 
     def free(self, status):
         cap = self.config.device_budget_gib
@@ -123,6 +125,7 @@ class ColocationMemoryPolicy:
 
     def initial_inference(self, memory_fraction):
         actor = self._actor()
+        initial = actor
         needed = self.required(
             0,
             int(memory_fraction * actor["total_bytes"])
@@ -130,7 +133,7 @@ class ColocationMemoryPolicy:
         )
         if self._pressure_enabled(actor):
             self._reclaim_shortfall(self._actor, actor, needed, "initial_inference")
-            return
+            return initial
         decisions = ["resident"]
         if self.free(actor) < needed:
             actor = self._actor("release_cache")
@@ -139,6 +142,7 @@ class ColocationMemoryPolicy:
             actor = self._actor("offload")
             decisions.append("actor_cpu")
         self._check(actor, needed, "initial_inference", decisions)
+        return initial
 
     def _resident_credits(self, status):
         reusable = max(0, status.get("reusable_workspace_bytes", 0))
@@ -150,8 +154,57 @@ class ColocationMemoryPolicy:
         )
         return backward, min(int(self.config.train_workspace_gib * GIB), forward_pool)
 
+    def _evacuate_inference_weights(self, *, required):
+        before = self._rollout()
+        weights = before["resident_bytes"]["weights"]
+        if not weights:
+            return before
+        dynamic = before.get("dynamic_kv") or {}
+        if dynamic.get("paused") or dynamic.get("live_blocks", 0) > 1:
+            if not required:
+                return before
+            if not dynamic.get("paused"):
+                raise RuntimeError("Cannot reclaim live KV without a retained pause")
+            # Preserve live KV. The reclaim RPC can only evict backed-up data.
+            after = self._rollout("reclaim", target_free_bytes=before["total_bytes"])
+        else:
+            after = self._rollout("offload")
+        if after["resident_bytes"]["weights"] or after["restore_bytes"] < weights:
+            raise RuntimeError("Incomplete inference weight backup before training")
+        self.log(
+            "TRAIN_HEADROOM "
+            + json.dumps(
+                dict(
+                    weight_bytes_evacuated=weights,
+                    free_before=before["free_bytes"],
+                    free_after=after["free_bytes"],
+                )
+            )
+        )
+        return after
+
+    def _prepare_staged_training(self, actor):
+        from areal.engine.phase_budget import stage_limit
+
+        status = self._evacuate_inference_weights(required=True)
+        needed, _ = stage_limit("entry", actor, self.phase_limits)
+        if self.free(status) < needed and self._pressure_enabled(status):
+            status = self._reclaim_shortfall(
+                self._rollout, status, needed, "train_entry", check=False
+            )
+        self._check(status, needed, "train_entry", ["staged_fsdp"])
+        if actor["restore_bytes"]:
+            restored = self._actor("restore")
+            if restored["restore_bytes"]:
+                raise RuntimeError("Incomplete actor restore before train")
+
     def train(self, resident=False):
+        if resident and self.projection_pressure and not self.resident_pressure:
+            self._evacuate_inference_weights(required=False)
         actor = self._actor()
+        if self.resident_pressure:
+            self._prepare_staged_training(actor)
+            return
         needed = self.required(
             self.config.train_workspace_gib,
             actor["restore_bytes"]
@@ -272,6 +325,8 @@ class ColocationMemoryPolicy:
         self._actor("restore")
 
     def concurrent_train(self):
+        if self.resident_pressure:
+            return False
         actor = self._actor()
         rollout = self._rollout()
         if actor["restore_bytes"] or rollout["restore_bytes"]:
@@ -389,9 +444,43 @@ class GroupColocationMemoryPolicy:
         ]
         self.rollout = rollout
 
-    def initial_inference(self, memory_fraction):
+        self.protected = False
+
+    def initial_inference(self, memory_fraction, *, inference_tp=1):
+        from areal.engine.phase_budget import select_protection
+
+        actors = [policy.initial_inference(memory_fraction) for policy in self.policies]
+        if not any("fsdp_model_bytes" in actor for actor in actors):
+            return
+        if not all(
+            "fsdp_model_bytes" in actor and "devices" not in actor for actor in actors
+        ):
+            raise RuntimeError("Expected one FSDP memory snapshot per training device")
+        config = self.policies[0].config
+        limits = dict(
+            workspace=int(config.train_workspace_gib * GIB),
+            margin=int(config.safety_margin_gib * GIB),
+            cap=None
+            if config.device_budget_gib is None
+            else int(config.device_budget_gib * GIB),
+        )
+        decision = select_protection(actors, limits, inference_tp)
+        if not decision.enabled:
+            return
+        # Every rank must install the same hooks and enter the same collectives.
         for policy in self.policies:
-            policy.initial_inference(memory_fraction)
+            policy.resident_pressure = decision.resident
+            policy.projection_pressure = decision.projection
+            policy.phase_limits = limits
+            policy._actor(
+                "status",
+                memory_protection=dict(
+                    resident=decision.resident,
+                    projection=decision.projection,
+                    limits=limits,
+                ),
+            )
+        self.protected = True
 
     def train(self, resident=False):
         for policy in self.policies:
