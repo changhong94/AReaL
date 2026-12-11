@@ -103,5 +103,63 @@ initialize both devices. Each restored process passed CANN Restore and Unlock, c
 the host values back to the devices, verified sums of 78 and 90 after another operation
 and exited zero. The driver recorded PASS_TWO_RESTORES. Evidence in the deployment root:
 `probe/test.py`, `logs/npu-test-v2`, `logs/first.log` and `logs/second.log`. This
-validates the two-device runtime; a C01 batch-three fork still needs application-level
-state capture and separate branch outputs.
+validates the two-device runtime. The C01 application-level test is described below.
+
+## C01 fork after the third batch on host 200
+
+In `r034-c01-fast-44b_b6p0`, branches A and B resumed sequentially from the same
+checkpoint. Each branch preserved the original three-batch prefix of `phases.jsonl` byte
+for byte (SHA-256 `65ca19808cd199eb83652a927f8094cdf9a8a5c19d61988fe07ec24896d59614`),
+completed six updates in total, reached `train.end` and `closed`, recorded 192 submitted
+entries, and exited with status zero. The driver checked both engine exits and recorded
+CLEAN SHUTDOWN PASS for each branch. The prefix check covers phase records. Evidence is
+in `restore-verified.py`, `restore-verified.log` and the two `branch-hccl-v1-*/latest/`
+directories under that run.
+
+A separate trial, `r034-c01-pipeline-v25qze6e`, failed its initial A restore in
+`repair-host-blocks.py` (`restore-verified.log`). Its later `ab-request-audit.log`
+records A2 and B2 passing with status zero and 192 entries each. These checks address
+restoration correctness and are excluded from the 41-case performance results.
+
+## Evaluating two-engine routing from a pre-dispatch snapshot
+
+Proposed experiment. Capture a request after arrival and before dispatch, for example
+when busy engine A has a prefix hit and idle engine B has a miss. Align both engines'
+queues, active requests and KV state with the router's observations. Account for each
+sent but unacknowledged request exactly once. Record subsequent arrivals and their
+relative times.
+
+Start with A/A. Route to A in both the original execution and restored branches, verify
+output and cache hits, and repeat restores to distinguish systematic latency bias from
+run-to-run variation. Then alternate A/B branches from the same snapshot, changing only
+the target request's first destination. Replay the same arrivals and let the same policy
+respond to each branch's evolving state. Measure target TTFT, TPOT and completion time,
+incumbent token gaps and SLO violations, and aggregate output tokens/s over a fixed
+window. Report restore time separately and treat differences within A/A variability as
+inconclusive.
+
+## Forecasting request completion from intermediate generation states
+
+Proposed offline study. At a point during generation, estimate both remaining output
+tokens and the probability of finishing within the next K tokens, where K reflects the
+scheduler's waiting budget. Earlier prediction experiments highlighted the risk of
+underestimating long answers.
+
+Log each token step and inexpensive signals such as EOS probability and the probability
+gap between leading tokens where available. Distinguish natural EOS, stop strings and
+length-limit truncation. At an example observation point of 100 generated tokens,
+compare requests that have reached the same progress but later finish at different
+lengths. Inspect completed traces backwards to discover signals, then evaluate those
+signals forwards with all future tokens hidden.
+
+Use lightweight per-token traces and take container and device snapshots only at
+selected observation points. For stochastic decoding, first verify reproducibility with
+the same random state. Then branch from the same prefix and KV state with identical
+sampling settings and independent future random draws to estimate the conditional
+distribution of remaining length. For greedy decoding, retain greedy settings and
+compare across requests. Keep each prompt and all its branches in one data split.
+Compare with the earlier predictor on the unchanged test set. Report underestimation
+risk on long answers, calibration of the probability of finishing within the window, and
+the fraction of wait decisions that exceed the budget at matched prediction coverage.
+Retain conservative scheduling when evidence is insufficient. This study contributes no
+measured gain to the 41-case benchmark.
