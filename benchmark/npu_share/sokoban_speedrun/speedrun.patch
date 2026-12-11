@@ -1,0 +1,687 @@
+--- a/speedrun.py
++++ b/speedrun.py
+@@ -26,6 +26,7 @@
+ 
+ import reasoning_gym
+ import torch
++import torch_npu
+ import torch.distributed as dist
+ import torch.nn.functional as F
+ from transformers import AutoModelForCausalLM, AutoTokenizer
+@@ -461,7 +462,7 @@
+ 
+ def resolve_torch_dtype(dtype_name: str, device: torch.device) -> torch.dtype:
+     if dtype_name == "auto":
+-        bf16_ok = device.type == "cuda" and torch.cuda.is_bf16_supported()
++        bf16_ok = device.type == "npu" and torch.npu.is_bf16_supported()
+         return torch.bfloat16 if bf16_ok else torch.float32
+     try:
+         return _TORCH_DTYPES[dtype_name]
+@@ -657,7 +658,7 @@
+         "max_model_len": max_model_len,
+         "enable_log_requests": False,
+         "seed": seed,
+-        "weight_transfer_config": WeightTransferConfig(backend="nccl"),
++        "weight_transfer_config": WeightTransferConfig(backend="hccl"),
+         # Raw remains the engine default for historical CISPO/eval. The REINFORCE
+         # recipe logs the actual sampling distribution for diagnostics, not weighting.
+         "logprobs_mode": logprobs_mode,
+@@ -698,7 +699,8 @@
+     outs = await asyncio.gather(*[_one(i) for i in range(n)])
+     # vLLM 0.22 can occasionally surface a None/empty completion (e.g. an aborted sample); drop
+     # them so one bad sample can't crash the whole run.
+-    outputs = [co for co in outs if co is not None and co.token_ids is not None]
++    assert len(outs)==n and all(co is not None and co.token_ids is not None for co in outs)
++    outputs = list(outs)
+     dropped = len(outs) - len(outputs)
+     if dropped:
+         print(f"[generate_group] dropped {dropped}/{len(outs)} None/empty vLLM completion(s)", flush=True)
+@@ -738,6 +740,10 @@
+     }
+ 
+ 
++def answer_base(seed, pid):
++    import hashlib
++    return (int.from_bytes(hashlib.blake2b(f"soko:{seed}:{pid}".encode(),digest_size=8).digest(),"big") & ((1<<57)-1)) << 5
++
+ async def generate_group(engine, prompt_token_ids: list[int], num_samples: int, sampling: dict) -> list[dict]:
+     """Generate num_samples completions for one prompt.
+ 
+@@ -807,7 +813,7 @@
+             cont = await _vllm_generate(
+                 engine, list(prompt_token_ids) + phase1 + marker, 1,
+                 temperature=answer_temperature, top_p=answer_top_p, top_k=answer_top_k, min_p=answer_min_p,
+-                max_tokens=budget, logprobs=logprobs, seed=seed,
++                max_tokens=budget, logprobs=logprobs, seed=seed + 16 + idx,
+             )
+             ans_toks = list(cont[0].token_ids) if cont else []
+             ans_lps = extract_sampled_logprobs(cont[0]) if cont else []
+@@ -842,6 +848,7 @@
+ 
+     async def one(req, launch_weight_version: int):
+         samples = await generate_group(engine, req["prompt_token_ids"], req["num_samples"], req["sampling"])
++        print(f"GEN_DONE pid={req['puzzle_id']} ts={time.monotonic():.6f} version={launch_weight_version} engine=dedicated",flush=True)
+         result_q.put(
+             {
+                 "type": MSG_ROLLOUT,
+@@ -892,9 +899,9 @@
+ async def _handle_control(engine, control_q, status_q, state):
+     import gc
+     from vllm.distributed.weight_transfer.base import WeightTransferInitRequest, WeightTransferUpdateRequest
+-    from vllm.distributed.weight_transfer.nccl_engine import (
+-        NCCLWeightTransferInitInfo,
+-        NCCLWeightTransferUpdateInfo,
++    from vllm_ascend.distributed.weight_transfer.hccl_engine import (
++        HCCLWeightTransferInitInfo,
++        HCCLWeightTransferUpdateInfo,
+     )
+ 
+     if GENERATOR_GC_COLLECT_EVERY:
+@@ -911,7 +918,7 @@
+             await engine.init_weight_transfer_engine(
+                 WeightTransferInitRequest(
+                     init_info=asdict(
+-                        NCCLWeightTransferInitInfo(
++                        HCCLWeightTransferInitInfo(
+                             master_address=msg["master_address"],
+                             master_port=msg["master_port"],
+                             rank_offset=1,
+@@ -924,15 +931,15 @@
+         elif msg["type"] == MSG_SYNC_WEIGHTS:
+             state["paused"] = True
+             await engine.pause_generation(mode="keep")
+-            await engine.start_weight_update(is_checkpoint_format=True)
++            await engine.collective_rpc("start_weight_update", kwargs={"is_checkpoint_format": False})
+             await engine.update_weights(
+                 WeightTransferUpdateRequest(
+                     update_info=asdict(
+-                        NCCLWeightTransferUpdateInfo(
++                        HCCLWeightTransferUpdateInfo(
+                             names=msg["names"],
+                             dtype_names=msg["dtype_names"],
+                             shapes=msg["shapes"],
+-                            packed=True,
++                            packed=False,
+                         )
+                     )
+                 )
+@@ -976,7 +983,7 @@
+ def engine_child_main(cfg, prompt_q, result_q, control_q, status_q):
+     """Spawn target for the vLLM generator child."""
+     random.seed(cfg["seed"])
+-    os.environ["CUDA_VISIBLE_DEVICES"] = cfg["visible_gpus"]
++    os.environ["ASCEND_RT_VISIBLE_DEVICES"] = cfg["visible_gpus"]
+     for key in list(os.environ):
+         if key in (
+             "RANK",
+@@ -996,7 +1003,12 @@
+     os.environ.setdefault("VLLM_DP_MASTER_IP", "127.0.0.1")
+     os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+     try:
+-        asyncio.run(_child_main_async(cfg, prompt_q, result_q, control_q, status_q))
++        if cfg.get("borrowed"):
++            from borrowed import serve
++            os.environ.update(AREAL_AUTO_MEMORY="1", AREAL_DYNAMIC_KV="1", AREAL_KV_SLAB_BLOCKS="16", PYTORCH_NPU_ALLOC_CONF="expandable_segments:False")
++            asyncio.run(serve(cfg,prompt_q,result_q,control_q,status_q))
++        else:
++            asyncio.run(_child_main_async(cfg, prompt_q, result_q, control_q, status_q))
+     except Exception as exc:
+         status_q.put({"type": MSG_ERROR, "msg": f"engine child crashed: {exc!r}"})
+         raise
+@@ -1018,15 +1030,21 @@
+ 
+ def _start_process_with_cuda_visible_devices(process, visible_gpus: str) -> None:
+     """Start a spawn child with CVD already present in its inherited environment."""
+-    old_cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+-    os.environ["CUDA_VISIBLE_DEVICES"] = visible_gpus
++    previous_allocator = os.environ.get("PYTORCH_NPU_ALLOC_CONF")
++    os.environ["PYTORCH_NPU_ALLOC_CONF"] = "expandable_segments:False"
++    old_cvd = os.environ.get("ASCEND_RT_VISIBLE_DEVICES")
++    os.environ["ASCEND_RT_VISIBLE_DEVICES"] = visible_gpus
+     try:
+         process.start()
+     finally:
++        if previous_allocator is None:
++            os.environ.pop("PYTORCH_NPU_ALLOC_CONF", None)
++        else:
++            os.environ["PYTORCH_NPU_ALLOC_CONF"] = previous_allocator
+         if old_cvd is None:
+-            os.environ.pop("CUDA_VISIBLE_DEVICES", None)
++            os.environ.pop("ASCEND_RT_VISIBLE_DEVICES", None)
+         else:
+-            os.environ["CUDA_VISIBLE_DEVICES"] = old_cvd
++            os.environ["ASCEND_RT_VISIBLE_DEVICES"] = old_cvd
+ 
+ 
+ # ============================ TRAINER DATA STRUCTURES & DISTRIBUTED PLUMBING ============================
+@@ -1185,6 +1203,13 @@
+     # fused=True single-kernels the update over the ~64GB of fp32 param/grad/state traffic
+     # (4B params × 16 B) instead of the multi-kernel foreach path. Same update math
+     # (not bitwise). CUDA-only, so fall back to the default path for non-CUDA direct tests.
++    if dist.is_initialized() and params and params[0].device.type == "npu":
++        # Keep the reference full-batch reduced gradients and fp32 AdamW; shard moment buffers across trainers.
++        from torch.distributed.optim import ZeroRedundancyOptimizer
++        return ZeroRedundancyOptimizer(
++            params, optimizer_class=torch.optim.AdamW, lr=args.learning_rate,
++            weight_decay=args.weight_decay, eps=args.adam_eps, foreach=False,
++        )
+     use_fused = bool(params) and all(p.is_cuda for p in params)
+     return torch.optim.AdamW(
+         params,
+@@ -1468,8 +1493,8 @@
+ def set_seed(seed: int, device: torch.device | str | None = None) -> None:
+     random.seed(seed)
+     torch.manual_seed(seed)
+-    if device is not None and str(device).startswith("cuda"):
+-        torch.cuda.manual_seed_all(seed)
++    if device is not None and str(device).startswith("npu"):
++        torch.npu.manual_seed_all(seed)
+ 
+ 
+ # ============================ PROMPT ENCODING & ROLLOUT POST-PROCESSING ============================
+@@ -2135,18 +2160,34 @@
+ 
+     def init_group(self):
+         # Blocks until the child's init_weight_transfer_engine rendezvouses. Trainer == rank 0.
+-        from vllm.distributed.weight_transfer.nccl_engine import NCCLWeightTransferEngine
+-        self._group = NCCLWeightTransferEngine.trainer_init(dict(
++        from vllm_ascend.distributed.weight_transfer.hccl_engine import HCCLWeightTransferEngine
++        self._group = HCCLWeightTransferEngine.trainer_init(dict(
+             master_address=self.master_address,
+             master_port=self.master_port,
+             world_size=self.world_size,
+         ))
+ 
+     def _named_parameters(self):
+-        # torch.compile wraps the body and inserts an `_orig_mod.` segment into param names; strip it
+-        # so the broadcast names match what the vLLM generator expects (no-op when --compile is off).
+-        for name, p in self.model.named_parameters():
+-            yield name.replace("_orig_mod.", ""), p
++        # TP=1 Qwen3 runtime layout: copy into resident graph-visible parameters.
++        if self.model.config.model_type != "qwen3" or not self.model.config.tie_word_embeddings:
++            raise RuntimeError("Direct publication requires tied Qwen3")
++        params = {n.replace("_orig_mod.", ""): v for n, v in self.model.named_parameters()}
++        done = set()
++        for name, param in params.items():
++            if name in done:
++                continue
++            for components, fused in ((("q_proj", "k_proj", "v_proj"), "qkv_proj"),
++                                      (("gate_proj", "up_proj"), "gate_up_proj")):
++                component = name.split(".")[-2]
++                if component in components:
++                    prefix, _, suffix = name.rsplit(".", 2)
++                    names = [f"{prefix}.{part}.{suffix}" for part in components]
++                    tensors = [params[n].detach().to(torch.bfloat16) for n in names]
++                    yield f"{prefix}.{fused}.{suffix}", torch.cat(tensors, dim=0)
++                    done.update(names)
++                    break
++            else:
++                yield name, param.detach().to(torch.bfloat16)
+ 
+     def metadata(self):
+         # Param names/dtypes/shapes are invariant across training steps, so build the
+@@ -2164,12 +2205,12 @@
+         """PRODUCER. Blocking NCCL broadcast; run via asyncio.to_thread / a thread so it
+         overlaps the child's update_weights recv. Drives ONLY the PyNccl weight-transfer group —
+         the daemon thread that calls this must NEVER issue a dist.* (trainer-group) collective."""
+-        from vllm.distributed.weight_transfer.nccl_engine import (
+-            NCCLWeightTransferEngine, NCCLTrainerSendWeightsArgs,
++        from vllm_ascend.distributed.weight_transfer.hccl_engine import (
++            HCCLWeightTransferEngine, HCCLTrainerSendWeightsArgs,
+         )
+-        NCCLWeightTransferEngine.trainer_send_weights(
++        HCCLWeightTransferEngine.trainer_send_weights(
+             iterator=self._named_parameters(),
+-            trainer_args=NCCLTrainerSendWeightsArgs(group=self._group, packed=True),
++            trainer_args=HCCLTrainerSendWeightsArgs(group=self._group, packed=False),
+         )
+ 
+ 
+@@ -2299,10 +2340,10 @@
+             env_lines.append("source snapshot: unavailable")
+         try:
+             import subprocess
+-            smi = subprocess.run(["nvidia-smi"], capture_output=True, text=True, timeout=10)
+-            env_lines.append(smi.stdout if smi.returncode == 0 else f"nvidia-smi failed: {smi.stderr}")
++            smi = subprocess.run(["npu-smi", "info"], capture_output=True, text=True, timeout=10)
++            env_lines.append(smi.stdout if smi.returncode == 0 else f"npu-smi failed: {smi.stderr}")
+         except Exception as exc:
+-            env_lines.append(f"nvidia-smi unavailable: {exc!r}")
++            env_lines.append(f"npu-smi unavailable: {exc!r}")
+         env_lines.append(f"argv: {sys.argv}")
+         env_lines.append(f"args: {vars(args)}")
+         d = RunLogger._DIVIDER
+@@ -2540,20 +2581,20 @@
+             "training requires --dtype float32 (non-fp32 untie of lm_head desyncs the "
+             "vLLM generator head from the trained policy on tied-embedding models)"
+         )
+-    if args.device and args.device.lower() != "cuda":
++    if args.device and args.device.lower() != "npu":
+         raise ValueError(
+-            "--device is currently only supported as 'cuda' for training; the pipeline depends "
+-            "on CUDA vLLM generation and NCCL weight transfer"
++            "--device must be npu for this runner; it depends "
++            "on Ascend vLLM generation and HCCL weight transfer"
+         )
+-    if not torch.cuda.is_available():
+-        raise RuntimeError("training requires CUDA; no CUDA device is available")
++    if not torch.npu.is_available():
++        raise RuntimeError("training requires an available Ascend NPU")
+ 
+     # Trainer ranks select their GPU via set_device(LOCAL_RANK) over all visible devices; a
+     # preset CUDA_VISIBLE_DEVICES would break that physical rank->GPU mapping. The vLLM child
+     # gets its own CVD from the layout below only for the child process start.
+-    if "CUDA_VISIBLE_DEVICES" in os.environ:
++    if "ASCEND_RT_VISIBLE_DEVICES" in os.environ:
+         raise ValueError(
+-            "run with CUDA_VISIBLE_DEVICES unset so each trainer rank maps to physical GPU "
++            "run with ASCEND_RT_VISIBLE_DEVICES unset so each trainer rank maps to physical GPU "
+             "LOCAL_RANK and the vLLM child can claim GPUs T..T+M-1"
+         )
+     # The recipe fills one NODE_GPUS-GPU node: torchrun WORLD_SIZE is the trainer count T
+@@ -2574,8 +2615,8 @@
+             f"whole {NODE_GPUS}-GPU node (use --nproc_per_node < {NODE_GPUS})"
+         )
+ 
+-    device = torch.device("cuda", ddp_local_rank)
+-    torch.cuda.set_device(device)          # pin trainer to physical GPU LOCAL_RANK before spawning the child
++    device = torch.device("npu", ddp_local_rank)
++    torch.npu.set_device(device)          # pin trainer to physical GPU LOCAL_RANK before spawning the child
+ 
+     # TWO-NCCL-GROUP RENDEZVOUS ORDER (load-bearing). The trainer runs two disjoint NCCL groups:
+     # (a) the TRAINER group (torch.distributed default over ranks 0..T-1, for grad all-reduce +
+@@ -2594,9 +2635,10 @@
+     if world_size > 1:
+         pg_timeout = timedelta(seconds=TRAINER_PG_TIMEOUT_S)
+         try:
+-            dist.init_process_group(backend="nccl", device_id=device, timeout=pg_timeout)
++            dist.init_process_group(backend="hccl", device_id=device, timeout=pg_timeout)
+         except TypeError:
+-            dist.init_process_group(backend="nccl", timeout=pg_timeout)
++            dist.init_process_group(backend="hccl", timeout=pg_timeout)
++        init_status_store = dist.PrefixStore(f"sokoban-init/{args.run}/", dist.distributed_c10d._get_default_store())
+         dist.barrier()  # (1) the ONLY init barrier; symmetric all-rank; see invariant above.
+         if getattr(args, "auto_run_name", False):
+             run_name_box = [args.run if ddp_rank == 0 else None]
+@@ -2614,7 +2656,7 @@
+ 
+     model, tokenizer = load_model_and_tokenizer(args, device)
+     train_autocast_dtype = (
+-        torch.bfloat16 if args.train_autocast_dtype == "bfloat16" and device.type == "cuda" else None
++        torch.bfloat16 if args.train_autocast_dtype == "bfloat16" and device.type == "npu" else None
+     )
+     model.config.use_cache = False
+     model.train()
+@@ -2702,6 +2744,76 @@
+     model_perf_info = None
+     run_logger = RunLogger(run_dir=run_dir, args=args, enabled=master_process)
+ 
++    from areal.infra.request_router import RequestLeasePool
++    from collections import deque
++    borrowed = []
++    pending_dispatch = deque()
++    tickets = {}
++    verified_versions = set()
++    remaining_for_step = args.examples_per_step
++    routes = RequestLeasePool([str(i) for i in range(8)], (args.inflight_requests + 7) // 8)
++    from bridge import NativeBridge
++    bridge=NativeBridge()
++    held=False
++    received=deque()
++    def accept_transport(msg):
++        if msg["type"]==MSG_ERROR:
++            raise RuntimeError(msg["msg"])
++        pid=msg["puzzle_id"]
++        ticket,lease_id,rank=tickets.pop(pid)
++        bridge.finish(pid,rank,time.monotonic())
++        if len(msg["samples"])!=args.num_samples or (rank>=4 and msg.get("borrowed_card")!=rank-4):
++            raise RuntimeError("Invalid answer group or route")
++        if rank>=4:
++            if msg["weight_version"]!=routes.versions[rank]:
++                raise RuntimeError("Borrowed group version mismatch")
++            verified_versions.add(msg["weight_version"])
++        routes.release(ticket,lease_id,observation={"finished":True,"total_tokens":sum(len(x["token_ids"]) for x in msg["samples"])})
++        routes.finish_group(str(pid+1))
++        received.append(msg)
++    def receive_ready():
++        while True:
++            try: msg=result_q.get_nowait()
++            except queue.Empty: break
++            accept_transport(msg)
++    routes.configure_borrow_horizon("reserve", range(4,8), lambda: remaining_for_step)
++    extra_groups = set()
++    def dispatch():
++        while pending_dispatch:
++            req = pending_dispatch[0]
++            pid = req["puzzle_id"]
++            key = str(pid+1)
++            ticket = key + ":1"
++            fixed_ranks = len(routes.ready) - len(routes.borrowed_ranks)
++            fixed_slots = fixed_ranks * routes.capacity
++            occupied = sum(rank < fixed_ranks for _, _, rank in tickets.values())
++            ready_ids = set(reorder_buffer) | {msg["puzzle_id"] for msg in received}
++            future_start = next_consume_pid + remaining_for_step
++            future_ready = sum(future_start <= q < future_start + args.examples_per_step for q in ready_ids)
++            deficit = args.examples_per_step - future_ready
++            # Bound speculation by both the reserve deficit and the number of open helpers.
++            open_helpers = sum(routes.ready[r] for r in routes.borrowed_ranks)
++            budget = min(open_helpers, (deficit + 3) // 4)
++            allow_extra = (occupied >= fixed_slots and pid >= future_start
++                           and remaining_for_step * 2 >= args.examples_per_step
++                           and len(extra_groups) < budget)
++            routes.horizon_mode = "prefer" if allow_extra else "reserve"
++            try:
++                lease = routes.acquire(ticket,key,key,1,{"question_id":key})
++            finally:
++                routes.horizon_mode = "reserve"
++            if lease is None:
++                break
++            pending_dispatch.popleft()
++            tickets[pid] = (ticket, lease["lease_id"],lease["rank"])
++            rank = lease["rank"]
++            dest = prompt_q if rank < 4 else borrowed[rank-4][1]
++            bridge.sent[pid] = time.monotonic()
++            extra = allow_extra and rank in routes.borrowed_ranks
++            if extra:
++                extra_groups.add(pid)
++            print0(f"ROUTE_EVENT pid={pid} rank={rank} ts={bridge.sent[pid]:.6f} extra={int(extra)} fixed_load={occupied}/{fixed_slots} future_ready={future_ready} budget={budget}")
++            dest.put(req)
+     def enqueue_puzzle(pid):
+         if not train_prompt_cache:
+             raise RuntimeError("train prompt cache is not initialized")
+@@ -2711,14 +2823,31 @@
+             "prompt_ids": cached.prompt_ids,
+             "prefix_length": cached.prefix_length,
+         }
+-        prompt_q.put({"type": MSG_GENERATE, "puzzle_id": pid,
++        pending_dispatch.append({"type": MSG_GENERATE, "puzzle_id": pid,
+                       "prompt_token_ids": cached.prompt_token_ids, "num_samples": args.num_samples,
+-                      "sampling": sampling})
++                      "sampling": dict(sampling, seed=answer_base(args.seed, pid))})
++        dispatch()
+ 
+     def _enqueue_next_puzzle() -> None:
+         nonlocal next_puzzle_id
+         enqueue_puzzle(next_puzzle_id)
+         next_puzzle_id += 1
++
++    def publish_borrowed(version):
++        started = time.monotonic()
++        from safetensors.torch import save_file
++        path = Path("/dev/shm") / f"sokoban-{os.getpid()}-v{version}.safetensors"
++        try:
++            save_file({name:t.detach().cpu().contiguous() for name,t in wsync._named_parameters()},str(path))
++            for _,_,bc,_ in borrowed:
++                bc.put(dict(type="publish",path=str(path),version=version))
++            for _,_,_,bs in borrowed:
++                ack = _await_status(bs,"published",timeout=1200)
++                if ack["version"] != version:
++                    raise RuntimeError("Stale borrowed publication ACK")
++        finally:
++            path.unlink(missing_ok=True)
++        return time.monotonic()-started
+ 
+     def _rank0_setup() -> None:
+         nonlocal train_prompt_cache
+@@ -2761,6 +2890,25 @@
+         wsync.init_group()                                  # (3) blocks on the child's PyNccl rendezvous
+         _await_status(status_q, MSG_ENGINE_READY)        # (4) weight-transfer engine ready
+ 
++        for card in range(world_size):
++            bc, bp, bs = ctx.Queue(), ctx.Queue(), ctx.Queue()
++            settings = dict(cfg, borrowed=True, visible_gpus=str(card), num_dp=1)
++            proc = ctx.Process(target=engine_child_main,args=(settings,bp,result_q,bc,bs))
++            _start_process_with_cuda_visible_devices(proc,str(card))
++            borrowed.append((proc,bp,bc,bs))
++        for proc,bp,bc,bs in borrowed:
++            _await_status(bs,MSG_ENGINE_READY,timeout=900)
++        # One empty round trip measures this deployment before puzzle dispatch.
++        before = time.monotonic()
++        for _,_,bc,_ in borrowed:
++            bc.put({"type":"withdraw"})
++        for _,_,_,bs in borrowed:
++            proof=_await_status(bs,"withdrawn")
++            assert not proof["requests"] and proof["live_blocks"]==0
++        reclaim=time.monotonic()-before
++        publish=publish_borrowed(0)
++        bridge.costs.append((publish,reclaim))
++        print0(f"V1_CALIBRATION publish={publish} reclaim={reclaim}")
+         for _ in range(args.inflight_requests):
+             _enqueue_next_puzzle()
+ 
+@@ -2825,12 +2973,23 @@
+         """Return the error for a controlled rank-0 reject; the blanket handler broadcasts."""
+         return RuntimeError(message)
+ 
++    batch_exchange = 0
++    def _broadcast_ready_batch(payload):
++        nonlocal batch_exchange
++        key = f"batch-ready/{batch_exchange}"
++        if ddp_rank == 0:
++            init_status_store.set(key, "ready")
++        else:
++            init_status_store.get(key)
++        dist.broadcast_object_list(payload, src=0)
++        batch_exchange += 1
++
+     def _broadcast_poison(poison_sent: list[bool]) -> None:
+         """Broadcast the poison sentinel to the workers so they unblock at the (next)
+         Phase-C broadcast and raise in lockstep. No-op at world_size==1 and idempotent
+         within a step (guarded by the single-element `poison_sent` flag holder)."""
+         if world_size > 1 and not poison_sent[0]:
+-            dist.broadcast_object_list(_abort_payload(), src=0)
++            _broadcast_ready_batch(_abort_payload())
+             poison_sent[0] = True
+ 
+     rank0_init_status_sent = False
+@@ -2838,12 +2997,11 @@
+     def _send_rank0_init_status(ok: bool, error: str | None = None) -> None:
+         nonlocal rank0_init_status_sent
+         if world_size > 1:
+-            dist.broadcast_object_list(_pipeline_init_status_payload(ok, error), src=0)
++            init_status_store.set("rank0", json.dumps(_pipeline_init_status_payload(ok, error)))
+         rank0_init_status_sent = True
+ 
+     def _recv_rank0_init_status() -> None:
+-        payload = _pipeline_init_status_payload(False, "rank 0 exited before sending init status")
+-        dist.broadcast_object_list(payload, src=0)
++        payload = json.loads(init_status_store.get("rank0"))
+         _raise_for_pipeline_init_status(payload[0])
+ 
+     # Single worker that double-buffers Phase E's microbatch host tensors (every rank tensorizes
+@@ -2868,6 +3026,8 @@
+         (with the reject-limit safety abort in CollectStats.register_reject). Raises on engine
+         errors — the caller's blanket handler broadcasts the poison sentinel."""
+         nonlocal next_consume_pid
++        nonlocal remaining_for_step
++        remaining_for_step = args.examples_per_step
+         cs = CollectStats()
+         reject_limit = max(256, args.examples_per_step * 64)
+ 
+@@ -2879,6 +3039,7 @@
+             if msg["type"] == MSG_ERROR:
+                 raise _abort_step(f"engine child error: {msg['msg']}")
+             pid = msg["puzzle_id"]
++            dispatch()
+             meta = puzzles.pop(pid)
+             for raw_sample in msg.get("samples", []):
+                 prefill, decode = rollout_model_token_counts(meta["prefix_length"], raw_sample)
+@@ -2895,7 +3056,9 @@
+                         f"{FIFO_HEAD_STALL_ABORT_S:.0f}s (generator dropped the request?)")
+                 t_wait_start = time.monotonic()
+                 try:
+-                    msg = result_q.get(timeout=ROLLOUT_GET_TIMEOUT_S)
++                    if not received:
++                        accept_transport(result_q.get(timeout=ROLLOUT_GET_TIMEOUT_S))
++                    msg=received.popleft()
+                 except queue.Empty:
+                     if not child.is_alive():
+                         raise _abort_step("vLLM child died during generation (no rollouts received)")
+@@ -2907,12 +3070,15 @@
+             # and the buffer (not the IPC queue) holds the inventory.
+             while True:
+                 try:
+-                    msg = result_q.get_nowait()
++                    if not received:
++                        accept_transport(result_q.get_nowait())
++                    msg=received.popleft()
+                 except queue.Empty:
+                     break
+                 _absorb_result(msg)
+             msg, meta = reorder_buffer.pop(next_consume_pid)
+             next_consume_pid += 1
++            remaining_for_step = max(1,args.examples_per_step-cs.puzzles_used)
+             _enqueue_next_puzzle()
+             pid, version = msg["puzzle_id"], msg["weight_version"]
+             if not is_fresh_enough(version, current_version, args.max_staleness):
+@@ -2969,13 +3135,18 @@
+             cs.samples_interrupted_answered_total += sum(
+                 1 for s, was in zip(processed_samples, interrupted) if was and s.moves is not None)
+             is_zero_var = args.zero_variance_filter and not group_has_signal(rewards)
++            if cs.groups_seen_total % 16 == 0:
++                print0(f"collect step={step+1} pid={pid} launch_v={version} groups={cs.groups_seen_total} used_before={cs.puzzles_used} answered={cs.samples_answered_total}/{cs.samples_seen_total} stale={cs.groups_stale} zero_before={cs.groups_zero_variance}")
++
+             t_log_start = time.monotonic()
+             if rollout_stream_q is not None:
+                 # Dict building only — the gz append happens on the stream writer thread. The
+                 # question text is omitted (puzzle_id + the pinned dataset reproduce it).
+                 status = "zero_variance" if is_zero_var else "trained"
+-                for sample, a in zip(processed_samples, adv_values):
++                assert len(processed_samples)==len(adv_values)==8
++                for ai,(sample, a) in enumerate(zip(processed_samples, adv_values)):
+                     rollout_stream_pending.append({
++                        "answer_index":ai, "seed":answer_base(args.seed,pid)+ai, "continuation_seed_if_used":answer_base(args.seed,pid)+16+ai,
+                         "step": step, "weight_version": version,
+                         "staleness": current_version - version,
+                         "puzzle_id": pid, "status": status,
+@@ -3016,7 +3187,7 @@
+     def _sync_weights_to_generators(times: dict[str, float]) -> None:
+         """RANK 0: push fresh weights to the vLLM generators (MSG_SYNC_WEIGHTS -> threaded
+         wsync.send() -> MSG_WEIGHTS_READY) and bump current_version."""
+-        nonlocal current_version
++        nonlocal current_version, held
+         t_sync_start = time.monotonic()
+         names, dtype_names, shapes = wsync.metadata()
+         current_version += 1
+@@ -3048,6 +3219,34 @@
+         t_status_wait_start = time.monotonic()
+         _await_status(status_q, MSG_WEIGHTS_READY)
+         times["weight_sync_wait"] = time.monotonic() - t_status_wait_start
++        receive_ready()
++        # No speculative acceptance: native filtering runs at consumption only.
++        bridge.seen += cs.groups_seen_total
++        bridge.used += cs.puzzles_used
++        ready = set(reorder_buffer) | {msg["puzzle_id"] for msg in received}
++        decision = bridge.decide(next_consume_pid, args.examples_per_step, ready,
++                                 tickets, [req["puzzle_id"] for req in pending_dispatch],
++                                 4*((args.inflight_requests+7)//8), time.monotonic()) if has_next_step else dict(action="keep", reason="run_complete")
++        outstanding=sum(rank>=4 for _,_,rank in tickets.values())
++        need_return=decision["action"]=="return" or outstanding>0
++        print0(f"V1_DECISION step={step+1} decision={decision} outstanding={outstanding} buffered={len(received)+len(reorder_buffer)} actual_return={need_return} safety_drain={bool(outstanding and decision['action']=='keep')}")
++        if not need_return:
++            held=True
++            dispatch()
++            times["sync"]=time.monotonic()-t_sync_start
++            return
++        publish_duration = publish_borrowed(current_version)
++        print0(f"PUBLISH_DONE version={current_version} seconds={publish_duration:.6f}")
++        bridge.costs.append((publish_duration, last_reclaim))
++        deadline=time.monotonic()+30
++        while any(rank>=4 for _,_,rank in tickets.values()):
++            if time.monotonic()>deadline: raise RuntimeError("Missing results after drain")
++            try: accept_transport(result_q.get(timeout=1))
++            except queue.Empty: continue
++        for rank in range(4,8): routes.open(rank,current_version)
++        held=False
++        dispatch()
++        print0(f"V1_ACK step={step+1} version={current_version} borrowed_versions={sorted(verified_versions)}")
+         times["sync"] = time.monotonic() - t_sync_start
+ 
+     def _finish_step_rank0(step: int, lr: float, cs: CollectStats, times: dict[str, float],
+@@ -3291,11 +3490,12 @@
+         gnorm_ewma = 0.0
+         solve_given_answer_ewma: float | None = None
+ 
+-        for step in range(num_steps):
+-            has_next_step = step < num_steps - 1
++        for step in range(3):
++            has_next_step = step < 2
+             t_step_start = time.monotonic()
+             if step == 0:
+                 # The record clock starts at the first training step; startup is untimed (see README rules).
++                print0(f"RL_START ts={t_step_start:.6f}")
+                 run_logger.start_clock(t_step_start)
+             lr = args.learning_rate * get_lr_multiplier(step, num_steps, args.init_lr_frac,
+                                                         args.warmup_steps, args.lr_schedule,
+@@ -3341,7 +3541,20 @@
+                     # ---- Phase A (RANK 0 ONLY): collect one step's worth of fresh, signal-
+                     # bearing rollouts (see _collect_step_batch above). ----
+                     cs = _collect_step_batch(step, t_step_start, times)
+-
++                    if not held:
++                        extra_groups.clear()
++                        started_reclaim = time.monotonic()
++                        print0(f"WITHDRAW_START step={step+1} ts={started_reclaim:.6f}")
++                        for rank in range(4,8): routes.close(rank)
++                        for _,bp,_,_ in borrowed: bp.put(dict(type="v1_fence"))
++                        for _,_,_,bs in borrowed: _await_status(bs,"fenced",timeout=120)
++                        for _,_,bc,_ in borrowed: bc.put({"type":"withdraw"})
++                        proofs=[_await_status(bs,"withdrawn") for _,_,_,bs in borrowed]
++                        last_reclaim = time.monotonic()-started_reclaim
++                        print0(f"WITHDRAW_DONE step={step+1} ts={started_reclaim+last_reclaim:.6f} seconds={last_reclaim:.6f}")
++                        print0(f"SHARED_RECLAIM step={step} proofs={proofs}")
++                    receive_ready()
++                    dispatch()
+                     # The collect loop only exits once `examples_per_step` signal groups landed, so
+                     # step_examples is non-empty by construction; guard it before scatter so an
+                     # empty batch never reaches sort_and_shard_for_microbatching -> build_rl_batch_varprefix_cpu.
+@@ -3394,7 +3607,7 @@
+                 payload = _scatter_payload(full_padded, full_adv, abort=False,
+                                            num_prompts=num_prompts_local)
+                 t_object_start = time.monotonic()
+-                dist.broadcast_object_list(payload, src=0)
++                _broadcast_ready_batch(payload)
+                 times["object_scatter_broadcast"] = time.monotonic() - t_object_start
+                 control, full_padded, full_adv = payload
+                 if control["abort"]:
+@@ -3549,7 +3762,7 @@
+             t_optimizer_start = time.monotonic()
+             grad_norm_t = torch.nn.utils.clip_grad_norm_(model.parameters(), args.grad_clip)
+             optimizer.step()
+-            torch.cuda.synchronize()
++            torch.npu.synchronize()
+             times["optimizer_clip"] = time.monotonic() - t_optimizer_start
+             loss_sum = float(loss_sum_t.detach())
+             is_ratio_acc = float(is_ratio_acc_t.detach())
+@@ -3574,6 +3787,10 @@
+             # ---- Phase G (ALL RANKS): single barrier strictly before rank 0's weight-sync
+             # round-trip (no trainer-group collective may appear between MSG_SYNC_WEIGHTS and
+             # MSG_WEIGHTS_READY below). ----
++            optimizer.zero_grad(set_to_none=True)
++            torch.npu.synchronize(device)
++            torch.npu.empty_cache()
++            print(f"TRAIN_RELEASE rank={ddp_rank} step={step} free={torch.npu.mem_get_info(device)[0]}",flush=True)
+             if world_size > 1:
+                 dist.barrier()
+             if master_process and not has_next_step:
+@@ -3587,6 +3804,7 @@
+             if master_process:
+                 try:
+                     _sync_weights_to_generators(times)
++                    print0(f"V1_AUDIT step={step+1} ticket_inventory={len(tickets)+len(received)+len(reorder_buffer)+len(pending_dispatch)} next_pid={next_consume_pid} borrowed_versions={sorted(verified_versions)}")
+                 except BaseException:
+                     if has_next_step:
+                         _broadcast_poison(poison_sent)
+@@ -3615,6 +3833,12 @@
+             decode_pool.shutdown(wait=False, cancel_futures=True)
+         # RANK-0-ONLY teardown: only rank 0 owns the child/queues/wsync/wandb. Workers just
+         # destroy the trainer process group. compute_cleanup() is a no-op when uninitialized.
++        for proc,bp,bc,bs in borrowed:
++            bc.put({"type":MSG_SHUTDOWN})
++        for proc,bp,bc,bs in borrowed:
++            proc.join(timeout=15)
++            if proc.is_alive():
++                proc.terminate()
+         if master_process and control_q is not None:
+             try:
+                 control_q.put({"type": MSG_SHUTDOWN})
