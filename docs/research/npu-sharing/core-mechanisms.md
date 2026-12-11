@@ -58,3 +58,17 @@ is introduced.
 
 R030 extends M1 to borrow idle inference devices for training. Its checkpoint-backed
 baseline regressed; see [R030](optimizations/R030-idle-inference-training-expansion.md).
+
+## Design principle: preserve the existing training path
+
+Integrate accelerator sharing through adapters for device lending and reclamation,
+memory management, request scheduling, and weight publication. By default, retain the
+native training framework, parallelism and sharding, gradient accumulation and
+communication, loss, precision, and optimizer. Preserve the existing weight transport
+while enforcing version consistency, request integrity, and memory checks.
+
+Measure end-to-end RL time at the same quality target and with matching timing
+boundaries. If the training backend or computation must change, document the change and
+its cost and run a dedicated-allocation control on the new backend. A cross-backend
+comparison measures the overall system difference and cannot isolate the effect of
+sharing.
